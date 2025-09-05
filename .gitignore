@@ -7,4 +7,4 @@ __pycache__/
 *.jpeg
 *output*
 *.lst
-/calvingFrames
+calvingFrames/
