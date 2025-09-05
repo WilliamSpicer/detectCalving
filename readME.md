@@ -1,3 +1,4 @@
+# autoDetect
 A Python-based toolkit for detecting calving events from a series of high resolution timelapse images.
 
 This was created for analysing timelapse imagery from Borebreen, Svalbard (08-08-2025 to 14-08-2025) during a surge. 
