@@ -5,7 +5,7 @@
 
 # Directories
 input_dir="../../"
-downscaled_dir="../downscaledImages"
+downscaled_dir="../../downscaledImages"
 output_dir="./output"
 
 mkdir -p "$downscaled_dir"
