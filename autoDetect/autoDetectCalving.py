@@ -27,7 +27,7 @@ output_fps_calving_frames = 5.0    # 2.5
 # =================================================================================
 # Load file lists and original image metadata 
 # =================================================================================
-with open("../preprocess/output/filelist_clean.txt") as f:
+with open("../preprocess/output/filelist.txt") as f:
     original_files = [line.strip() for line in f]
 
 with open("../preprocess/output/timestamps.txt") as f:
