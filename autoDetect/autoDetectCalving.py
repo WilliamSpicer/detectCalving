@@ -213,4 +213,4 @@ if ssim_writer is not None:
     ssim_writer.release()
 cap.release()
 cv2.destroyAllWindows()
-print(f"SSIM animation saved in '{os.path.join(output_dir, 'ssim_animation.mp4')}'")
+print(f"SSIM animation saved in '{os.path.join(output_dir, 'calving_ssim.mp4')}'")
