@@ -2,7 +2,5 @@
 __pycache__/
 *.pyc
 .AppleDouble
-
-# macOS
 ._*
 
