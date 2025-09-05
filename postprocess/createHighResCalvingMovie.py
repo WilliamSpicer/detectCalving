@@ -14,7 +14,7 @@ import re
 
 # ===============================
 CSV_FILE = Path("../manualReview/output_manualReview/calving_event_summary_reviewed.csv")
-FILELIST_FILE = Path("../preprocess/output/filelist_clean.txt")
+FILELIST_FILE = Path("../preprocess/output/filelist.txt")
 ORIGINAL_ASS = Path("../preprocess/timestamps.ass")
 IMAGES_ROOT = Path("../../") ## UPDATE THIS BEFORE RUNNING!!!!!!!
 OUTPUT_DIR = Path("./output")
