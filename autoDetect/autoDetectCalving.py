@@ -8,7 +8,7 @@ from skimage.metrics import structural_similarity as ssim
 # =================================================================================
 # Config
 # =================================================================================
-video_path = "../preprocess/output/full_timelapse_with_timestamps.mp4"
+video_path = "../preprocess/output/timelapse_with_timestamps.mp4"
 mask_path = '../preprocess/output/glacierMask.png'
 save_folder = "./calvingFrames"
 os.makedirs(save_folder, exist_ok=True)
