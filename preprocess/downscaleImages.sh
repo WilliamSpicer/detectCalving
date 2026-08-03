@@ -4,7 +4,7 @@
 # Save generated filelists in ./output
 
 # Directories
-input_dir="../../"
+input_dir="../../raw-images/"
 downscaled_dir="../../downscaledImages"
 output_dir="./output"
 
