@@ -5,7 +5,7 @@ import numpy as np
 # =============================
 # Define input and output paths 
 # =============================
-image_path = '../downscaledImages/000030.jpg'  # reference frame
+image_path = '../../downscaledImages/040000.jpg'  # reference frame
 mask_out = './output/glacierMask.png'   # output mask
 
 # =============================
