@@ -166,8 +166,8 @@ while True:
     ssim_writer.write(disp)
 
     # Display (optional)
-    cv2.imshow("SSIM Detection", disp)
-    cv2.waitKey(display_delay)
+    #cv2.imshow("SSIM Detection", disp)
+    #cv2.waitKey(display_delay)
 
     prev_gray_crop = gray_crop.copy()
     prev_frame = frame.copy()
