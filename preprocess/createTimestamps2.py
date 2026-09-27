@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Script to generate timestamps and create a timelapse animation from ./downscaledImages
 # Timestamp! This file takes the DateTimeOriginal timestamp (local time UTC+2) and then subtracts 1 hour (UTC+1) - for some reason?
+# To check original file timestamp: exiftool -DateTimeOriginal IMG_4950.JPG
 
 import sys
 import shlex
