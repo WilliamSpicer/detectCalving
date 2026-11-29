@@ -2,9 +2,16 @@
 A Python toolkit for detecting iceberg calving events in high-resolution, high-frequency
 timelapse imagery (e.g. one image every 2–3 s).
 
-It was first built for Borebreen, Svalbard (8–14 Aug 2025, during a surge) and is now used
-for Wahlenberg, Svalbard (29 Jul – 1 Aug 2026). Both deployments used a Canon 700D taking an
-image every ~3 s.
+It was first built for Borebreen, Svalbard (8–14 Aug 2025, during a surge), with a Canon 700D
+on the northern side of the fjord taking an image every 3 s. It has since been developed for
+high-frequency imagery (an image every 2–3 s) from Wahlenbergbreen (29 Jul – 1 Aug 2026;
+Canon 700D, 85 mm prime lens) and Tunabreen (30 Jul – 2 Aug 2026; Canon 650D, 50 mm prime
+lens).
+
+### Where the raw images go
+Keep the camera's original images in a folder named `raw-images` next to `detectCalving/`,
+in the folder structure the camera created (e.g. `raw-images/100CANON/`, `101CANON/`, …).
+Another location works too: pass it to `buildManifest.py` with `--raw-dir`.
 
 ## Setup
 Requires Python 3.10+, plus `exiftool` and `ffmpeg` (e.g. `brew install exiftool ffmpeg`).
@@ -31,7 +38,7 @@ its inputs relative to its own location, so it can be run from any folder; the c
 cd preprocess
 python buildManifest.py --raw-dir /path/to/raw-images --utc-offset 2
 ```
-- `--raw-dir`: folder containing the camera's `1*CANON` folders.
+- `--raw-dir`: folder containing the camera's `1*CANON` folders (default `../../raw-images`).
 - `--utc-offset`: hours the camera clock was ahead of UTC (see *Camera clock and UTC* below).
 - Optional: `--drift` (clock drift, s/day), `--full-decode` (fully decode every image as
   well; slower, more thorough), `--refresh-exif` (re-read capture times instead of using
@@ -59,9 +66,12 @@ setting is not reliable. Establish the offset from an outside reference:
 - field notes of when the camera started;
 - if needed, the sun: under midnight sun, shadow directions show local solar time.
 
-For Wahlenberg 2026 the camera clock was on Svalbard summer time (UTC+2), established from
+For Wahlenbergbreen 2026 the camera clock was on Svalbard summer time (UTC+2), established from
 phone setup photos and field notes. The evidence is recorded in `buildManifest.py`. Use
 `--drift` (s/day) if a second reference shows the clock drifted.
+
+**Check the offset separately for every camera and deployment.** The Tunabreen camera
+(Canon 650D) has not been checked yet; do not assume it matches Wahlenbergbreen.
 
 ### 2. Draw the glacier-front mask (`preprocess/createMask.py`)
 ```bash
@@ -201,10 +211,12 @@ file; at the default 40 Mbit/s the movie is about 5 MB per second of video.
 
 ## Legacy scripts
 Superseded by the workflow above; kept for reference only.
-- `preprocess/downscaleImages.sh` downscales all images to 1920×1080. Not needed.
-- `preprocess/createTimestamps.py` makes a timestamped 1080p timelapse video. Replaced by
-  `postprocess/createTimelapseVideo.py`. **Its timestamps use a fixed −1 h correction,
-  which is wrong for Wahlenberg 2026**, and its video stops at the first missing image.
+- `preprocess/downscaleImages.sh` and `downscaleImagesOptimised.sh` downscale all images to
+  1920×1080. Not needed.
+- `preprocess/createTimestamps.py` and `createTimestamps2.py` make a timestamped 1080p
+  timelapse video. Replaced by `postprocess/createTimelapseVideo.py`. **Their timestamps
+  use a fixed −1 h correction, which is wrong for Wahlenbergbreen 2026 (the camera clock
+  was UTC+2, so the correction is −2 h)**, and their videos stop at the first missing image.
 - `autoDetect/autoDetectCalving.py` is the old frame-to-frame SSIM detector. It runs on that
   video, so it covered only the frames before the first missing image.
 
