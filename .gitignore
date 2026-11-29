@@ -4,7 +4,14 @@ __pycache__/
 .AppleDouble
 ._*
 *.JPG
+*.jpg
 *.jpeg
 *output*
 *.lst
 calvingFrames/
+
+# Python virtual environment
+.venv/
+
+# detection cache (large, rebuildable)
+cache/

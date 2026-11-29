@@ -1,260 +1,245 @@
 #!/usr/bin/env python3
 """
-High-resolution glacier calving timelapse generator with chunked drawbox markers and accurate ASS timestamps.
-Squares for calving events are overlaid on event frames and BEFORE/AFTER frames.
-Every frame gets the exact timestamp text from the original ASS file.
+High-resolution movie of the reviewed calving events, with UTC timestamps.
+
+For each event (in time order):
+  - a 1-second title card: event number, calving style, UTC time, size;
+  - the images from CONTEXT_BEFORE frames before the change to CONTEXT_AFTER
+    frames after it (never across a gap), at high resolution, steadied using
+    the detection alignment, with a box around the event (or the refined
+    location you clicked during review);
+  - an enlarged full-resolution inset of the event area (top right), so small
+    ice falls are visible;
+  - the UTC time and image name on every frame.
+
+Needs: manualReview/output/events_reviewed.csv (from manualReviewCalving.py).
+Use --source detected to make a movie of the detected events before reviewing.
+
+Usage
+  python createHighResCalvingMovie.py                       # reviewed calving events
+  python createHighResCalvingMovie.py --styles sheet_collapse,stack_topple
+  python createHighResCalvingMovie.py --source detected --min-area 1500
+  python createHighResCalvingMovie.py --height 1080         # smaller file
+
+Outputs (in ./output)
+  calving_events_highres.mp4          the movie
+  calving_events_highres_index.csv    where each event starts in the movie (seconds)
 """
 
-import csv
-import subprocess
+import argparse
+import os
+import time
+from multiprocessing import Pool
 from pathlib import Path
-from typing import List, Dict, Optional
-from PIL import Image
-import re
 
-# ===============================
-CSV_FILE = Path("../manualReview/output_manualReview/calving_event_summary_reviewed.csv")
-FILELIST_FILE = Path("../preprocess/output/filelist.txt")
-ORIGINAL_ASS = Path("../preprocess/output/timestamps.ass")
-IMAGES_ROOT = Path("./") ## UPDATE THIS BEFORE RUNNING!!!!!!!
-OUTPUT_DIR = Path("./output")
-OUTPUT_DIR.mkdir(exist_ok=True)
-OUTPUT_FILE = Path("./output/calving_events_highres.mp4")
+import cv2
+import numpy as np
+import pandas as pd
 
-FPS = 3
-BEFORE = 1
-AFTER = 2
-ENCODER = "h264_videotoolbox"
-BITRATE = "20M"
-SQUARE_SIZE = 25
-CHUNK_SIZE = 500
-# ===============================
+import videoTools as vt
 
-def load_events(csv_file: Path) -> List[Dict]:
-    events = []
-    with open(csv_file, newline='') as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if row['calving_style'] != 'false_positive':
-                row['frame'] = int(row['frame'])
-                try:
-                    row['refined_x'] = float(row.get('refined_x', ''))
-                    row['refined_y'] = float(row.get('refined_y', ''))
-                except (ValueError, TypeError):
-                    row['refined_x'] = None
-                    row['refined_y'] = None
-                events.append(row)
-    return events
+CONTEXT_BEFORE = 5        # images before the last pre-event image
+CONTEXT_AFTER = 10        # images after the first post-event image
+CARD_SECONDS = 1.0
+NOT_CALVING = {"", "false_positive", "unsure"}
+INSET_FRAC = 1 / 3        # inset width as a fraction of the video width
+MIN_INSET_ZOOM = 1.5      # only show the inset when it enlarges the event at least this much
+MIN_WIN_W, MIN_WIN_H = 600, 400   # full-res px around the event for the inset
+BOX_COLOR = (40, 40, 255)
 
-def load_filelist(filelist_file: Path) -> List[str]:
-    with open(filelist_file) as f:
-        return [line.strip() for line in f if line.strip()]
 
-def collect_context_indices(indices: List[int], before: int, after: int, total: int) -> List[int]:
-    seq = []
-    for idx in indices:
-        start = max(0, idx - before)
-        end = min(total - 1, idx + after)
-        seq.extend(range(start, end + 1))
-    return seq
+# ---------------------------------------------------------------- geometry
+def event_window(e, full_w, full_h):
+    """Full-res crop (3:2) around the event for the inset."""
+    bw, bh = e["bbox_x1"] - e["bbox_x0"], e["bbox_y1"] - e["bbox_y0"]
+    ww = max(MIN_WIN_W, bw * 2.5)
+    wh = max(MIN_WIN_H, bh * 2.5)
+    ww, wh = max(ww, wh * 1.5), max(wh, ww / 1.5)
+    ww, wh = int(min(ww, full_w)), int(min(wh, full_h))
+    cx, cy = (e["bbox_x0"] + e["bbox_x1"]) / 2, (e["bbox_y0"] + e["bbox_y1"]) / 2
+    x0 = int(np.clip(cx - ww / 2, 0, full_w - ww))
+    y0 = int(np.clip(cy - wh / 2, 0, full_h - wh))
+    return x0, y0, x0 + ww, y0 + wh
 
-def deduplicate(seq: List[int]) -> List[int]:
-    seen = set()
-    out = []
-    for x in seq:
-        if x not in seen:
-            seen.add(x)
-            out.append(x)
-    return out
 
-def write_ffmpeg_manifest(image_paths: List[Path], manifest_file: Path) -> None:
-    with open(manifest_file, 'w') as mf:
-        for p in image_paths:
-            mf.write(f"file '{p.as_posix()}'\n")
+def event_box(e):
+    """Box to draw (full-res px): refined location if set, else the detected bbox."""
+    if pd.notna(e.get("refined_x")) and pd.notna(e.get("refined_y")):
+        half = max(60, 0.5 * max(e["bbox_x1"] - e["bbox_x0"], e["bbox_y1"] - e["bbox_y0"]))
+        return (e["refined_x"] - half, e["refined_y"] - half,
+                e["refined_x"] + half, e["refined_y"] + half)
+    pad = 0.15 * max(e["bbox_x1"] - e["bbox_x0"], e["bbox_y1"] - e["bbox_y0"], 100)
+    return e["bbox_x0"] - pad, e["bbox_y0"] - pad, e["bbox_x1"] + pad, e["bbox_y1"] + pad
 
-# ----------------------------
-# ASS timestamp helpers
-# ----------------------------
-def ass_time_to_seconds(ass_time: str) -> float:
-    """Convert ASS timestamp 'H:MM:SS.cs' to seconds."""
-    try:
-        h, m, s = ass_time.split(':')
-        return int(h) * 3600 + int(m) * 60 + float(s)
-    except Exception as e:
-        print(f"Error parsing timestamp '{ass_time}': {e}")
-        return 0.0
 
-def parse_ass_dialogues_with_times(ass_file: Path) -> List[Dict]:
-    dialogues = []
-    with open(ass_file, 'r', encoding='utf-8') as f:
-        for line in f:
-            if line.strip().startswith('Dialogue:'):
-                parts = line.strip().split(',', 9)
-                if len(parts) == 10:
-                    start = ass_time_to_seconds(parts[1])
-                    end = ass_time_to_seconds(parts[2])
-                    text = parts[9]
-                    dialogues.append({'start': start, 'end': end, 'text': text})
-    return dialogues
+# ---------------------------------------------------------------- rendering
+def _render(job):
+    kind = job["kind"]
+    w, h, full_w, full_h = job["w"], job["h"], job["full_w"], job["full_h"]
+    s = h / 1080
+    full = cv2.imread(job["path"], cv2.IMREAD_COLOR)
+    if full is None:
+        img = np.zeros((h, w, 3), np.uint8)
+        vt.label(img, f"{job['frame_id']}: image could not be read", (40, 40), 1.0 * s)
+        return [img.tobytes()] * job["repeat"]
+    dx, dy = job["shift"]
+    if dx or dy:
+        M = np.float32([[1, 0, -dx], [0, 1, -dy]])
+        full = cv2.warpAffine(full, M, (full.shape[1], full.shape[0]), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REPLICATE)
+    img = cv2.resize(full, (w, h), interpolation=cv2.INTER_AREA)
+    k = w / full_w                                   # full-res -> video scale
 
-# ----------------------------
-# Drawbox / overlay filters
-# ----------------------------
-def build_drawbox_filter(events, frame_indices, fps, image_paths, before=1, after=2, square_size=30):
-    filters = []
-    for i, frame_idx in enumerate(frame_indices):
-        frame_events = [ev for ev in events if ev.get('refined_x') is not None and ev.get('refined_y') is not None
-                        and ev['frame'] - before <= frame_idx <= ev['frame'] + after]
-        if not frame_events:
-            continue
+    if kind == "card":
+        img = (img * 0.35).astype(np.uint8)
+        lines = job["card_lines"]
+        y = int(h * 0.38)
+        for i, (txt, sc) in enumerate(lines):
+            (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, sc * s, max(1, int(2 * sc * s)))
+            cv2.putText(img, txt, ((w - tw) // 2, y), cv2.FONT_HERSHEY_SIMPLEX, sc * s,
+                        (255, 255, 255), max(1, int(2 * sc * s)), cv2.LINE_AA)
+            y += int(th * 2.2)
+        return [img.tobytes()] * job["repeat"]
 
-        img_path = image_paths[i]
-        with Image.open(img_path) as img:
-            iw, ih = img.size
-        scale = min(1920 / iw, 1080 / ih)
-        iw_scaled = iw * scale
-        ih_scaled = ih * scale
-        pad_x = (1920 - iw_scaled) / 2
-        pad_y = (1080 - ih_scaled) / 2
+    # event box on the main view
+    bx0, by0, bx1, by1 = [int(v * k) for v in job["box"]]
+    cv2.rectangle(img, (bx0, by0), (bx1, by1), BOX_COLOR, max(2, int(3 * s)), cv2.LINE_AA)
 
-        start_time = i / fps
-        end_time = (i + 1) / fps
+    # inset: full-resolution crop of the event area, top right (only when it magnifies;
+    # large events are already clear in the main view)
+    x0, y0, x1, y1 = job["window"]
+    iw = int(w * INSET_FRAC)
+    ih = int(iw * (y1 - y0) / (x1 - x0))
+    zoom = (iw / (x1 - x0)) / k
+    m = int(16 * s)
+    if zoom >= MIN_INSET_ZOOM:
+        crop = cv2.resize(full[y0:y1, x0:x1], (iw, ih), interpolation=cv2.INTER_LINEAR)
+        zb = [int((v - o) * iw / (x1 - x0)) for v, o in zip(job["box"], (x0, y0, x0, y0))]
+        cv2.rectangle(crop, (zb[0], zb[1]), (zb[2], zb[3]), BOX_COLOR, max(1, int(2 * s)), cv2.LINE_AA)
+        ix, iy = w - iw - m, m
+        cv2.rectangle(img, (ix - 3, iy - 3), (ix + iw + 2, iy + ih + 2), (255, 255, 255), 3)
+        img[iy:iy + ih, ix:ix + iw] = crop
+        vt.label(img, f"zoom x{zoom:.1f}", (ix, iy + ih + int(6 * s)), 0.6 * s)
+        # where the inset comes from
+        cv2.rectangle(img, (int(x0 * k), int(y0 * k)), (int(x1 * k), int(y1 * k)),
+                      (255, 255, 255), max(1, int(1.5 * s)), cv2.LINE_AA)
 
-        for ev in frame_events:
-            orig_x = (ev['refined_x'] - pad_x) / scale
-            orig_y = (ev['refined_y'] - pad_y) / scale
-            filters.append(
-                f"drawbox=x={orig_x-square_size/2}:y={orig_y-square_size/2}:w={square_size}:h={square_size}:"
-                f"color=red@0.7:t=3:enable='between(t,{start_time},{end_time})'"
-            )
-    return ','.join(filters) if filters else None
+    # text
+    vt.label(img, job["title"], (m, m), 0.85 * s)
+    vt.label(img, job["phase"], (m, m + int(52 * s)), 0.65 * s,
+             color=(80, 200, 255) if job["phase"].startswith("before") else (255, 255, 255))
+    vt.label(img, job["ts"], (m, h - int(118 * s)), 1.15 * s)
+    vt.label(img, job["frame_id"], (m, h - int(58 * s)), 0.6 * s, color=(220, 220, 220))
+    return [img.tobytes()] * job["repeat"]
 
-# ----------------------------
-# Chunk processing
-# ----------------------------
-def process_chunk(chunk_idx, chunk_frame_indices, image_paths_chunk, events, fps, encoder, bitrate, output_prefix, ass_file: Optional[Path], global_start_idx: int):
-    manifest_file = Path(f"{output_prefix}_chunk_{chunk_idx}.txt")
-    chunk_output = Path(f"{output_prefix}_chunk_{chunk_idx}.mp4")
-    write_ffmpeg_manifest(image_paths_chunk, manifest_file)
 
-    # Drawboxes
-    filter_str = build_drawbox_filter(events, chunk_frame_indices, fps, image_paths_chunk, BEFORE, AFTER, SQUARE_SIZE)
+# ---------------------------------------------------------------- main
+def load_events(source, styles, min_area):
+    if source == "reviewed":
+        p = vt.REVIEW_DIR / "events_reviewed.csv"
+        if not p.exists():
+            raise SystemExit(f"ERROR: {p} not found. Review events with "
+                             "manualReview/manualReviewCalving.py, or use --source detected.")
+        ev = pd.read_csv(p, dtype={"calving_style": str}).fillna({"calving_style": ""})
+        ev = ev[~ev["calving_style"].isin(NOT_CALVING)]
+        if styles:
+            ev = ev[ev["calving_style"].isin(styles)]
+    else:
+        p = vt.DETECT_DIR / "events.csv"
+        if not p.exists():
+            raise SystemExit(f"ERROR: {p} not found. Run autoDetect/detectCalvingEvents.py first.")
+        ev = pd.read_csv(p)
+        ev["calving_style"] = "not reviewed"
+    ev = ev[ev["peak_area_px"] >= min_area]
+    return ev.sort_values("t_peak_utc").reset_index(drop=True)
 
-    # Generate ASS subtitles for this chunk
-    chunk_ass_file = None
-    if ass_file:
-        dialogues = parse_ass_dialogues_with_times(ass_file)
-        header = []
-        with open(ass_file, 'r', encoding='utf-8') as f:
-            for line in f:
-                if not line.strip().startswith('Dialogue:'):
-                    header.append(line)
-        chunk_ass_lines = []
-        for i, frame_idx in enumerate(chunk_frame_indices):
-            text = dialogues[frame_idx]['text'] if frame_idx < len(dialogues) else ''
-            # KEY FIX: Use local chunk time instead of global time
-            start_sec = i / fps  # Start from 0 for each chunk
-            end_sec = (i + 1) / fps
-            start_time = f"{int(start_sec//3600)}:{int((start_sec%3600)//60):02d}:{start_sec%60:05.2f}"
-            end_time = f"{int(end_sec//3600)}:{int((end_sec%3600)//60):02d}:{end_sec%60:05.2f}"
-            chunk_ass_lines.append(f"Dialogue: 0,{start_time},{end_time},Default,,0,0,0,,{text}\n")
-        chunk_ass_file = Path(f"{output_prefix}_chunk_{chunk_idx}.ass")
-        with open(chunk_ass_file, 'w', encoding='utf-8') as f:
-            f.writelines(header)
-            f.writelines(chunk_ass_lines)
 
-        if filter_str:
-            filter_str = f"subtitles={chunk_ass_file},{filter_str}"
-        else:
-            filter_str = f"subtitles={chunk_ass_file}"
-
-    # Build ffmpeg command
-    cmd = [
-        'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-safe', '0',
-        '-f', 'concat', '-r', str(fps), '-i', str(manifest_file),
-    ]
-    if encoder == 'h264_videotoolbox':
-        cmd += ['-c:v', 'h264_videotoolbox', '-b:v', bitrate, '-allow_sw', '1', '-pix_fmt', 'nv12']
-    elif encoder == 'libx264':
-        cmd += ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-pix_fmt', 'yuv420p']
-    elif encoder == 'prores_ks':
-        cmd += ['-c:v', 'prores_ks', '-profile:v', '3']
-
-    if filter_str:
-        cmd += ['-vf', filter_str]
-
-    cmd += ['-movflags', '+faststart', str(chunk_output)]
-    subprocess.run(cmd, check=True)
-    manifest_file.unlink()
-    
-    # Clean up chunk ASS file
-    if chunk_ass_file and chunk_ass_file.exists():
-        chunk_ass_file.unlink()
-    
-    return chunk_output
-
-# ----------------------------
-# Main
-# ----------------------------
 def main():
-    print("Loading events...")
-    events = load_events(CSV_FILE)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--source", choices=["reviewed", "detected"], default="reviewed",
+                    help="reviewed calving events (default) or all detected events")
+    ap.add_argument("--styles", default="",
+                    help="comma-separated calving styles to include (default: all calving)")
+    ap.add_argument("--min-area", type=float, default=0, help="only events at least this big")
+    ap.add_argument("--fps", type=float, default=3, help="video frame rate (default 3)")
+    ap.add_argument("--height", type=int, default=2304,
+                    help="video height in px (default 2304 = 3456x2304, the largest H.264 "
+                         "size for these 3:2 images)")
+    ap.add_argument("--no-align", action="store_true", help="do not steady camera movement")
+    ap.add_argument("--out", type=Path, default=vt.OUT_DIR / "calving_events_highres.mp4")
+    ap.add_argument("--bitrate", default="40M")
+    ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 2)))
+    args = ap.parse_args()
 
-    print("Loading filelist...")
-    filelist = load_filelist(FILELIST_FILE)
-    total = len(filelist)
+    styles = [s.strip() for s in args.styles.split(",") if s.strip()]
+    ev = load_events(args.source, styles, args.min_area)
+    if ev.empty:
+        raise SystemExit("No events to include (check --source, --styles, --min-area).")
+    meta, m = vt.load_manifest()
+    raw_dir = Path(meta["raw_dir"])
+    use = m[m["usable"] & m["t"].notna()].reset_index(drop=True)
+    pos = {f: i for i, f in enumerate(use["frame_id"])}
+    full_w, full_h = int(use["width"].iloc[0]), int(use["height"].iloc[0])
+    w, h = vt.even_size(args.height * full_w / full_h, args.height)
+    shifts = {} if args.no_align else vt.load_shifts()
 
-    event_indices = [e['frame'] for e in events]
-    seq_indices = collect_context_indices(event_indices, BEFORE, AFTER, total)
-    seq_indices = deduplicate(seq_indices)
+    jobs, index, n_frames = [], [], 0
+    card_repeat = max(1, int(round(CARD_SECONDS * args.fps)))
+    for e in ev.to_dict("records"):
+        i0, i1 = pos.get(e["before_frame_id"]), pos.get(e["after_frame_id"])
+        if i0 is None or i1 is None:
+            print(f"  skipping event {e['event_id']}: frames not in manifest")
+            continue
+        seg = use["segment_id"]
+        lo, hi = i0, i1
+        while lo > 0 and i0 - lo < CONTEXT_BEFORE and seg.iloc[lo - 1] == seg.iloc[i0]:
+            lo -= 1
+        while hi < len(use) - 1 and hi - i1 < CONTEXT_AFTER and seg.iloc[hi + 1] == seg.iloc[i1]:
+            hi += 1
+        style = str(e["calving_style"]).replace("_", " ")
+        t_peak = pd.Timestamp(e["t_peak_utc"].rstrip("Z"))
+        common = dict(w=w, h=h, full_w=full_w, full_h=full_h,
+                      window=event_window(e, full_w, full_h), box=event_box(e))
+        title = f"Event {e['event_id']}  -  {style}"
+        index.append({"event_id": e["event_id"], "calving_style": e["calving_style"],
+                      "t_peak_utc": e["t_peak_utc"], "video_start_s": round(n_frames / args.fps, 2)})
+        bf = use.iloc[i0]
+        jobs.append(dict(common, kind="card", path=str(raw_dir / bf["path"]),
+                         frame_id=bf["frame_id"], shift=shifts.get(bf["frame_id"], (0.0, 0.0)),
+                         repeat=card_repeat,
+                         card_lines=[(f"Event {e['event_id']}", 2.0), (style, 1.4),
+                                     (t_peak.strftime("%Y-%m-%d %H:%M:%S UTC"), 1.1),
+                                     (f"area {int(e['peak_area_px']):,} px", 0.8)]))
+        n_frames += card_repeat
+        for i in range(lo, hi + 1):
+            r = use.iloc[i]
+            phase = ("before" if i <= i0 else "after" if i >= i1 else "during") + \
+                    f"   ({i - lo + 1}/{hi - lo + 1})"
+            jobs.append(dict(common, kind="frame", path=str(raw_dir / r["path"]),
+                             frame_id=r["frame_id"], shift=shifts.get(r["frame_id"], (0.0, 0.0)),
+                             repeat=1, title=title, phase=phase,
+                             ts=r["t"].strftime("%Y-%m-%d %H:%M:%S UTC")))
+            n_frames += 1
 
-    print(f"Total frames to process: {len(seq_indices)}")
-    image_paths = [IMAGES_ROOT / filelist[i] for i in seq_indices]
-
-    # Split into chunks
-    chunks = [seq_indices[i:i + CHUNK_SIZE] for i in range(0, len(seq_indices), CHUNK_SIZE)]
-    chunk_image_paths = [image_paths[i:i + CHUNK_SIZE] for i in range(0, len(image_paths), CHUNK_SIZE)]
-
-    chunk_files = []
-    global_idx = 0  # Track global frame index for timestamps
-
-    for idx, (chunk_frames, chunk_paths) in enumerate(zip(chunks, chunk_image_paths)):
-        chunk_file = process_chunk(
-            chunk_idx=idx,
-            chunk_frame_indices=chunk_frames,
-            image_paths_chunk=chunk_paths,
-            events=events,
-            fps=FPS,
-            encoder=ENCODER,
-            bitrate=BITRATE,
-            output_prefix='chunk',
-            ass_file=ORIGINAL_ASS,
-            global_start_idx=global_idx
-        )
-        chunk_files.append(chunk_file)
-        global_idx += len(chunk_frames)
-
-    # Concatenate chunk videos
-    concat_manifest = Path('chunks_concat.txt')
-    with open(concat_manifest, 'w') as f:
-        for cf in chunk_files:
-            f.write(f"file '{cf.as_posix()}'\n")
-
-    print("Concatenating chunk videos into final output...")
-    cmd_concat = [
-        'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-safe', '0',
-        '-f', 'concat', '-i', str(concat_manifest), '-c', 'copy', str(OUTPUT_FILE)
-    ]
-    subprocess.run(cmd_concat, check=True)
-
-    # Clean up temporary chunk files and manifest
-    for cf in chunk_files:
-        if cf.exists():
-            cf.unlink()
-    concat_manifest.unlink()
-
-    print("Done! Timelapse saved to", OUTPUT_FILE)
+    print(f"{len(index)} events, {n_frames} video frames ({w}x{h} at {args.fps:g} fps = "
+          f"{vt.fmt_duration(n_frames / args.fps)}); alignment: "
+          f"{'from detection run' if shifts else 'none'}")
+    writer = vt.open_writer(args.out, w, h, args.fps, args.bitrate)
+    t0, last, done = time.time(), time.time(), 0
+    with Pool(args.workers) as pool:
+        for frames in pool.imap(_render, jobs, chunksize=1):
+            for fr in frames:
+                writer.stdin.write(fr)
+            done += 1
+            if time.time() - last > 20 or done == len(jobs):
+                print(f"  {done}/{len(jobs)} images  {done / (time.time() - t0):.1f}/s", flush=True)
+                last = time.time()
+    vt.close_writer(writer)
+    idx_path = args.out.with_name(args.out.stem + "_index.csv")
+    pd.DataFrame(index).to_csv(idx_path, index=False)
+    print(f"Saved {args.out}\nSaved {idx_path}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

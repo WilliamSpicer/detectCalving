@@ -1,0 +1,14 @@
+# Python packages for detectCalving. Install into a virtual environment:
+#   python3 -m venv .venv && source .venv/bin/activate
+#   pip install -r requirements.txt
+#
+# Not installable with pip; install separately (e.g. `brew install exiftool ffmpeg`):
+#   exiftool  - capture times and exposure settings (preprocess/buildManifest.py)
+#   ffmpeg    - writing videos (postprocess/*)
+#
+# Minimum versions are the ones the scripts were tested with.
+numpy>=1.26
+pandas>=2.1
+opencv-python>=4.8       # cv2: image I/O, mask drawing, review windows
+scikit-image>=0.22       # SSIM in autoDetect/autoDetectCalving.py
+matplotlib>=3.8          # coverage figure in preprocess/plotCoverage.py

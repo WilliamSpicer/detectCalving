@@ -11,7 +11,7 @@ FILELIST = "./output/filelist.txt"         # original list of all image paths
 ASS_OUT = "./output/timestamps.ass"        # final ASS subtitle file
 TXT_OUT = "./output/timestamps.txt"        
 VIDEO_OUT = "./output/timelapse_with_timestamps.mp4" 
-DOWNSCALED_DIR = Path("../downscaledImages") # check against downscaleImages.sh
+DOWNSCALED_DIR = Path("../../downscaledImages") # check against downscaleImages.sh
 FPS = 10                          # frames per second
 BATCH = 3000                      # number of images per exiftool call
 VIDEO_HEIGHT = 1080
@@ -100,7 +100,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     # --- Create timelapse video using ffmpeg ---
     ffmpeg_cmd = (
-        f'ffmpeg -framerate {FPS} -start_number 1 -i ../downscaledImages/%06d.jpg '
+        f'ffmpeg -framerate {FPS} -start_number 1 -i ../../downscaledImages/%06d.jpg '
         f'-vf "subtitles={ASS_OUT}:force_style=\'Alignment=2,Fontsize={FONT_SIZE},MarginV={MARGIN_V}\'" '
         f'-c:v h264_videotoolbox -profile:v high -b:v 10M -pix_fmt yuv420p '
         f'-frames:v {len(downscaled)} -movflags +faststart {VIDEO_OUT}'
