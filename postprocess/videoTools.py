@@ -116,7 +116,7 @@ def default_encoder():
 
 def open_writer(path, w, h, fps, bitrate="12M", encoder=None):
     if shutil.which("ffmpeg") is None:
-        sys.exit("ERROR: ffmpeg not found (brew install ffmpeg).")
+        sys.exit("ERROR: ffmpeg not found (macOS: brew install ffmpeg; Linux: sudo apt install ffmpeg).")
     encoder = encoder or default_encoder()
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",

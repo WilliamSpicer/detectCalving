@@ -40,19 +40,79 @@ Without any config file the scripts use the old layout, but `buildManifest.py` t
 clock evidence): copy one next to its `raw-images/` as `deployment.yaml`.
 
 ## Setup
-Requires Python 3.10+, plus `exiftool` and `ffmpeg` (macOS: `brew install exiftool ffmpeg`;
-Debian/Ubuntu: `sudo apt install libimage-exiftool-perl ffmpeg python3-venv`).
+Requires Python 3.10+, plus two command-line tools: `exiftool` (capture times and exposure
+settings) and `ffmpeg` (videos). The Python packages go in a virtual environment called
+`detectCalving`.
 
+Create the virtual environment in your home folder (`~/venvs/detectCalving`), not on the
+external drive. The drive is formatted exFAT, which cannot hold the symbolic links a
+virtual environment needs on Linux, and on macOS it would fill the environment with hidden
+`._` files. One environment serves every deployment.
+
+In the commands below, replace `/path/to/detectCalving` with where the code is, e.g.
+`/Volumes/CrucialX10/Tunabreen/Tunabreen-Camera/detectCalving` (macOS) or
+`/run/media/<user>/CrucialX10/Tunabreen/Tunabreen-Camera/detectCalving` (Linux).
+
+### macOS
+Install [Homebrew](https://brew.sh) if you do not have it, then:
 ```bash
-cd detectCalving
-python3 -m venv .venv
-source .venv/bin/activate        # run this in each new terminal before the scripts
-pip install -r requirements.txt
+brew install python exiftool ffmpeg
+python3 -m venv ~/venvs/detectCalving
+source ~/venvs/detectCalving/bin/activate
+pip install -r /path/to/detectCalving/requirements.txt
 ```
 
-On an external drive formatted for Windows/macOS (exFAT), macOS creates hidden `._` files.
-They are ignored by git and by the scripts. If git starts reporting `non-monotonic index`
-errors, run `dot_clean .` from `detectCalving/`.
+macOS creates hidden `._` files on exFAT drives. They are ignored by git and by the
+scripts. If git starts reporting `non-monotonic index` errors, run `dot_clean .` from
+`detectCalving/`.
+
+### Linux
+**With administrator rights (sudo)**, on Debian/Ubuntu:
+```bash
+sudo apt install python3-venv libimage-exiftool-perl ffmpeg
+python3 -m venv ~/venvs/detectCalving
+source ~/venvs/detectCalving/bin/activate
+pip install -r /path/to/detectCalving/requirements.txt
+```
+If `python3 -m venv` complains that `ensurepip` is not available, install the venv package
+for your Python version, e.g. `sudo apt install python3.14-venv`.
+
+**Without sudo**, use [uv](https://docs.astral.sh/uv/) for the environment (install it with
+`curl -LsSf https://astral.sh/uv/install.sh | sh` if `uv --version` fails), and install
+ExifTool into your home folder. ExifTool is a Perl program, and Perl is part of every
+Linux system.
+```bash
+# Python environment
+uv venv ~/venvs/detectCalving
+source ~/venvs/detectCalving/bin/activate
+uv pip install -r /path/to/detectCalving/requirements.txt
+
+# ExifTool, in ~/.local (version number from exiftool.org, download from its official mirror)
+mkdir -p ~/.local/opt ~/.local/bin && cd ~/.local/opt
+V=$(curl -fsSL https://exiftool.org/ver.txt)
+curl -fL -o exiftool.tar.gz "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-$V.tar.gz/download"
+tar xzf exiftool.tar.gz && rm exiftool.tar.gz
+ln -sf ~/.local/opt/Image-ExifTool-$V/exiftool ~/.local/bin/exiftool
+```
+If `exiftool` is then not found, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc`
+and open a new terminal. If `ffmpeg` is missing and you cannot install it, ask your system
+administrator: it is only needed for the videos.
+
+### Every new terminal
+Activate the environment before running the scripts:
+```bash
+source ~/venvs/detectCalving/bin/activate      # the prompt then shows (detectCalving)
+```
+To shorten this, add `alias detectCalving='source ~/venvs/detectCalving/bin/activate'` to
+`~/.zshrc` (macOS) or `~/.bashrc` (Linux); then typing `detectCalving` activates it.
+In VS Code, choose *Python: Select Interpreter* and pick `~/venvs/detectCalving/bin/python`.
+
+Check that everything is in place:
+```bash
+python -c "import cv2, numpy, pandas, yaml, matplotlib; print('Python packages OK')"
+exiftool -ver
+ffmpeg -version | head -1
+```
 
 ## Workflow for a new deployment
 Four steps: build the manifest, draw the mask, detect events, review them; then, optionally,
@@ -104,7 +164,9 @@ phone setup photos and field notes (recorded in `deployments/wahlenbergbreen-202
 `clock.drift_ref_camera_time` (default: the first image).
 
 **Check the offset separately for every camera and deployment.** The Tunabreen camera
-(Canon 600D) has not been checked yet; do not assume it matches Wahlenbergbreen.
+(Canon 600D) was checked separately and was also on UTC+2: a phone photo (GMT+02:00) shows it
+running at 15:31 as the team left, 7 min after the timelapse started at camera time 15:23:59
+(evidence in Tunabreen's `deployment.yaml`).
 
 #### Image scale (areas in m²)
 Detected areas are measured in image pixels. A pixel covers more ice the further away the
@@ -264,16 +326,17 @@ Writes `calving_events_highres.mp4` and `calving_events_highres_index.csv` (wher
 event starts in the video, in seconds). Use `--height 1080` or `--bitrate` for a smaller
 file; at the default 40 Mbit/s the movie is about 5 MB per second of video.
 
-## Legacy scripts
-Superseded by the workflow above; kept for reference only.
-- `preprocess/downscaleImages.sh` and `downscaleImagesOptimised.sh` downscale all images to
-  1920×1080. Not needed.
-- `preprocess/createTimestamps.py` and `createTimestamps2.py` make a timestamped 1080p
-  timelapse video. Replaced by `postprocess/createTimelapseVideo.py`. **Their timestamps
-  use a fixed −1 h correction, which is wrong for Wahlenbergbreen 2026 (the camera clock
-  was UTC+2, so the correction is −2 h)**, and their videos stop at the first missing image.
-- `autoDetect/autoDetectCalving.py` is the old frame-to-frame SSIM detector. It runs on that
-  video, so it covered only the frames before the first missing image.
+## Legacy scripts (`legacy/`)
+The first version of the workflow is kept in `legacy/` for reference only; see
+`legacy/README.md`. Do not use it: its timestamps subtract a fixed 1 h, which is wrong for
+both 2026 deployments (camera clocks on UTC+2), and its videos and detections stop at the
+first missing image.
+- `legacy/preprocess/downscaleImages.sh`, `downscaleImagesOptimised.sh`: downscale all
+  images to 1920×1080. Not needed.
+- `legacy/preprocess/createTimestamps.py`, `createTimestamps2.py`: timestamped 1080p
+  timelapse video. Replaced by `postprocess/createTimelapseVideo.py`.
+- `legacy/autoDetect/autoDetectCalving.py`: the old frame-to-frame SSIM detector, run on
+  that video. Replaced by `autoDetect/detectCalvingEvents.py`.
 
 Outputs of these legacy scripts, safe to ignore: `preprocess/output/filelist.txt`,
 `timestamps.txt`, `timestamps.ass`, `timelapse_with_timestamps.mp4`, `glacierMask.png`
