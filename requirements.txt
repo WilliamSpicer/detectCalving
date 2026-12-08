@@ -13,3 +13,4 @@ opencv-python>=4.8       # cv2: image I/O, mask drawing, review windows
 scikit-image>=0.22       # SSIM in legacy/autoDetect/autoDetectCalving.py only
 matplotlib>=3.8          # coverage figure in preprocess/plotCoverage.py
 pyyaml>=6.0              # deployment.yaml (deployment.py)
+pillow>=10.0             # event animations (autoDetect/makeEventAnimations.py)

@@ -9,10 +9,12 @@ work_dir/preprocess or ../preprocess/output; see deployment.py):
 
 How it works
   Pass 1 (slow, once): read every usable raw image at 1/4 resolution, align it to
-     the mask's reference frame (phase correlation of edge images, from the
-     mountains down to the ice front, to remove camera shake and drift; edges
-     keep this reliable when the sun is low), crop to the ice front and store the
-     crop in a cache. The raw images are read only once; later runs reuse the
+     the mask's reference frame (phase correlation of edge images, to remove camera
+     shake and drift; edges keep this reliable when the sun is low), crop to the ice
+     front and store the crop in a cache. Alignment uses the stable-ground mask
+     (stableMask.json, drawn with createMask.py --stable) when there is one, so
+     that calving cannot disturb it; otherwise the ice front and the strip above
+     it (detection.align_region in the config, or --align-region). The raw images are read only once; later runs reuse the
      cache. Interrupted runs resume where they stopped.
   Pass 2 (fast): for every frame t, compare the median of the 3 frames BEFORE
      t with the median of the 3 frames FROM t onwards (same segment only, never
@@ -75,6 +77,9 @@ MASK_EDGE_PX = -3               # px (1/4 scale) to grow (+) or shrink (-) the m
 ALIGN_STRIP_HEIGHT = 200        # px (1/4 scale) above the mask added to the alignment region
                                 # (region = this strip + the ice-front crop)
 ALIGN_METHOD = "edges-v2"       # part of the cache key: change it to force a rebuild
+STABLE_RAMP_PX = 8              # px (1/4 scale): stable-ground weights fade to 0 over this
+                                # distance inside the mask edge, so the edge itself does
+                                # not look like a fixed feature to the phase correlation
 MAX_SHIFT_PX = 20               # larger shifts (1/4 scale) are treated as failed alignment
 MIN_ALIGN_RESPONSE = 0.03       # phase-correlation peak below this = failed alignment
 
@@ -111,11 +116,33 @@ def load_inputs(prep_dir: Path):
                     usecols=["frame_idx", "frame_id", "path", "t_utc", "segment_id",
                              "usable", "width", "height", "exposure_change"])
     m["t"] = pd.to_datetime(m["t_utc"].str.rstrip("Z"), errors="coerce")
-    return meta, mask, m
+    sp = prep_dir / "stableMask.json"
+    stable = json.loads(sp.read_text()) if sp.exists() else None
+    return meta, mask, m, stable
 
 
-def geometry(mask, full_w, full_h):
-    """Crop box and masks at 1/4 scale, from the full-res mask polygon."""
+def stable_region(stable, w, h):
+    """Bounding box (1/4 scale) and weights of the stable-ground areas."""
+    polys = [np.array(pg, dtype=np.float64) / SCALE for pg in stable["polygons_xy_fullres"]]
+    allp = np.vstack(polys)
+    x0, y0 = max(0, int(np.floor(allp[:, 0].min()))), max(0, int(np.floor(allp[:, 1].min())))
+    x1 = min(w, int(np.ceil(allp[:, 0].max())) + 1)
+    y1 = min(h, int(np.ceil(allp[:, 1].max())) + 1)
+    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    for pg in polys:
+        cv2.fillPoly(m, [np.round(pg - [x0, y0]).astype(np.int32)], 1)
+    ramp = np.clip(cv2.distanceTransform(m, cv2.DIST_L2, 5) / STABLE_RAMP_PX, 0, 1)
+    weight = (ramp * ramp * (3 - 2 * ramp)).astype(np.float32)        # smooth 0 -> 1
+    if weight.sum() < 500:
+        sys.exit("ERROR: the stable-ground areas are too small to align on; draw larger "
+                 "ones (createMask.py --stable) or set detection.align_region: front.")
+    return {"mode": "stable", "y0": y0, "y1": y1, "x0": x0, "x1": x1, "weight": weight}
+
+
+def geometry(mask, full_w, full_h, stable=None):
+    """Crop box and masks at 1/4 scale, from the full-res mask polygon. The alignment
+    region is the stable-ground areas if `stable` is given, else the ice front and
+    the ALIGN_STRIP_HEIGHT strip above it (full image width)."""
     w, h = full_w // SCALE, full_h // SCALE
     poly = np.array(mask["polygon_xy_fullres"], dtype=np.float64) / SCALE
     x0 = max(0, int(np.floor(poly[:, 0].min())) - CROP_MARGIN)
@@ -127,9 +154,13 @@ def geometry(mask, full_w, full_h):
     if MASK_EDGE_PX:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * abs(MASK_EDGE_PX) + 1,) * 2)
         crop_mask = (cv2.dilate if MASK_EDGE_PX > 0 else cv2.erode)(crop_mask, k)
-    a0, a1 = max(0, y0 - ALIGN_STRIP_HEIGHT), y1
+    if stable is not None:
+        align = stable_region(stable, w, h)
+    else:
+        align = {"mode": "front", "y0": max(0, y0 - ALIGN_STRIP_HEIGHT), "y1": y1,
+                 "x0": 0, "x1": w, "weight": None}
     return {"w": w, "h": h, "x0": x0, "x1": x1, "y0": y0, "y1": y1,
-            "align_y0": a0, "align_y1": a1, "crop_mask": crop_mask}
+            "align": align, "crop_mask": crop_mask}
 
 
 # =================================================================================
@@ -142,6 +173,16 @@ def edge_image(gray):
     """Gradient magnitude: alignment on edges ignores changes in light and shadow."""
     a = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 1.5)
     return cv2.magnitude(cv2.Sobel(a, cv2.CV_32F, 1, 0), cv2.Sobel(a, cv2.CV_32F, 0, 1))
+
+
+def align_image(gray, al):
+    """Edge image of the alignment region. With stable-ground weights, the edges are
+    made zero-mean inside the areas and faded to zero outside them."""
+    e = edge_image(gray[al["y0"]:al["y1"], al["x0"]:al["x1"]])
+    w = al["weight"]
+    if w is not None:
+        e = (e - float((e * w).sum() / w.sum())) * w
+    return e
 
 
 def _init_pass1(ref_strip, geo, stack_path, shape):
@@ -158,7 +199,7 @@ def _pass1_one(job):
     img = cv2.imread(path, READ_FLAG)
     if img is None or img.shape != (g["h"], g["w"]):
         return row, np.nan, np.nan, 0.0, False
-    strip = edge_image(img[g["align_y0"]:g["align_y1"]])
+    strip = align_image(img, g["align"])
     # phaseCorrelate modifies its inputs in place (OpenCV 4.11): always pass copies,
     # or the shared reference degrades with every call.
     (dx, dy), resp = cv2.phaseCorrelate(_G["ref"].copy(), strip, _G["hann"].copy())
@@ -200,7 +241,7 @@ def run_pass1(frames, raw_dir, geo, ref_path, cache_dir, workers, rebuild):
         return idx
 
     ref = cv2.imread(str(ref_path), READ_FLAG)
-    ref_strip = edge_image(ref[geo["align_y0"]:geo["align_y1"]])
+    ref_strip = align_image(ref, geo["align"])
     jobs = [(int(r), str(raw_dir / p)) for r, p in zip(todo["row"], todo["path"])]
     print(f"Pass 1: reading {len(jobs)} raw images with {workers} workers "
           f"({len(frames) - len(jobs)} already cached) ...")
@@ -529,6 +570,10 @@ def main():
                          "default: detection.min_area_m2)")
     ap.add_argument("--k-sigma", type=float, default=None,
                     help="change threshold in noise units (default: detection.k_sigma, else 5)")
+    ap.add_argument("--align-region", choices=["auto", "stable", "front"], default=None,
+                    help="what to align frames on: stable = the stable-ground mask, front = "
+                         "the ice front and the strip above it, auto = stable if "
+                         "stableMask.json exists (default: detection.align_region, else auto)")
     ap.add_argument("--no-previews", action="store_true")
     ap.add_argument("--rebuild-cache", action="store_true")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
@@ -555,13 +600,32 @@ def main():
         sys.exit("ERROR: --min-area-m2 needs the image scale in the deployment config "
                  "(scale.m_per_px or scale.distance_to_front_m).")
 
-    meta, mask, m = load_inputs(prep_dir)
+    meta, mask, m, stable = load_inputs(prep_dir)
     raw_dir = Path(meta["raw_dir"])
     full_w, full_h = int(mask["image_width"]), int(mask["image_height"])
-    geo = geometry(mask, full_w, full_h)
+    align_region = args.align_region or det["align_region"] or "auto"
+    if align_region not in ("auto", "stable", "front"):
+        sys.exit(f"ERROR: detection.align_region must be auto, stable or front, not "
+                 f"'{align_region}'.")
+    if align_region == "stable" and stable is None:
+        sys.exit(f"ERROR: alignment on stable ground needs {prep_dir / 'stableMask.json'}: "
+                 "draw it with preprocess/createMask.py --stable, or use align_region front.")
+    use_stable = stable is not None and align_region != "front"
+    if use_stable and stable["reference_frame_id"] != mask["reference_frame_id"]:
+        sys.exit(f"ERROR: stableMask.json was drawn on {stable['reference_frame_id']} but "
+                 f"glacierMask.json on {mask['reference_frame_id']}; redraw the stable-ground "
+                 "mask (createMask.py --stable) so both use the same reference frame.")
+    geo = geometry(mask, full_w, full_h, stable if use_stable else None)
+    al = geo["align"]
     print(f"Raw images: {raw_dir}")
-    print(f"Analysis crop (1/{SCALE} scale): x {geo['x0']}-{geo['x1']}, y {geo['y0']}-{geo['y1']}; "
-          f"alignment strip y {geo['align_y0']}-{geo['align_y1']}")
+    print(f"Analysis crop (1/{SCALE} scale): x {geo['x0']}-{geo['x1']}, y {geo['y0']}-{geo['y1']}")
+    if use_stable:
+        print(f"Alignment: on stable ground ({len(stable['polygons_xy_fullres'])} areas, "
+              f"x {al['x0']}-{al['x1']}, y {al['y0']}-{al['y1']} at 1/{SCALE} scale)")
+    else:
+        print(f"Alignment: on the ice front and the strip above it (y {al['y0']}-{al['y1']} at "
+              f"1/{SCALE} scale)" + ("; stableMask.json not used (align_region: front)"
+                                    if stable is not None else ""))
     print(f"Scale: {deployment.scale_summary(cfg, full_w)}")
     # Smallest area (1/4-scale px) pass 2 must keep so that no area above the threshold is
     # missed; the exact threshold is applied when grouping.
@@ -576,9 +640,11 @@ def main():
     # All usable frames of the right size, in time order: these are the cache rows
     usable = m[m["usable"] & (m["width"] == full_w) & (m["height"] == full_h)].reset_index(drop=True)
     usable["row"] = np.arange(len(usable))
-    key_src = json.dumps([list(usable["frame_id"]), mask["polygon_xy_fullres"], SCALE,
-                          CROP_MARGIN, ALIGN_STRIP_HEIGHT, ALIGN_METHOD,
-                          mask["reference_frame_id"]])
+    key_parts = [list(usable["frame_id"]), mask["polygon_xy_fullres"], SCALE,
+                 CROP_MARGIN, ALIGN_STRIP_HEIGHT, ALIGN_METHOD, mask["reference_frame_id"]]
+    if use_stable:                       # front alignment keeps the old key (old caches stay valid)
+        key_parts += ["stable", stable["polygons_xy_fullres"], STABLE_RAMP_PX]
+    key_src = json.dumps(key_parts)
     frames = usable
     if args.start:
         frames = frames[frames["t"] >= pd.Timestamp(args.start.rstrip("Z"))]
@@ -654,7 +720,7 @@ def main():
         "site": cfg["site"], "config": cfg["config_path"],
         "start": args.start, "end": args.end, "n_frames": int(len(frames)),
         "scale": SCALE, "n_before": N_BEFORE, "n_after": N_AFTER, "max_window_s": MAX_WINDOW_S,
-        "mask_edge_px": MASK_EDGE_PX, "flat_sigma": FLAT_SIGMA, "k_sigma": k_sigma, "min_abs_change": MIN_ABS_CHANGE,
+        "align_region": al["mode"], "mask_edge_px": MASK_EDGE_PX, "flat_sigma": FLAT_SIGMA, "k_sigma": k_sigma, "min_abs_change": MIN_ABS_CHANGE,
         "min_area": min_value, "min_area_unit": unit,
         "image_scale": deployment.scale_summary(cfg, full_w), "merge_gap_s": MERGE_GAP_S,
         "merge_dist_fullres_px": MERGE_DIST_FULLRES_PX,

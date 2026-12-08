@@ -25,6 +25,8 @@ Usage
 Outputs (in work_dir/postprocess, or ./output)
   calving_events_highres.mp4          the movie
   calving_events_highres_index.csv    where each event starts in the movie (seconds)
+  With --styles the names get the styles as a suffix, e.g.
+  calving_events_highres_sheet_collapse_stack_topple.mp4 (+ _index.csv).
 """
 
 import argparse
@@ -176,15 +178,18 @@ def main():
                          "size for these 3:2 images)")
     ap.add_argument("--no-align", action="store_true", help="do not steady camera movement")
     ap.add_argument("--out", type=Path, default=None,
-                    help="output file (default: calving_events_highres.mp4 in the output folder)")
+                    help="output file (default: calving_events_highres.mp4 in the output folder, "
+                         "with the --styles as a suffix, e.g. calving_events_highres_ice_fall.mp4)")
     vt.deployment.add_config_arg(ap)
     ap.add_argument("--bitrate", default="40M")
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 2)))
     args = ap.parse_args()
 
     vt.configure(args.config)
-    args.out = args.out or vt.OUT_DIR / "calving_events_highres.mp4"
     styles = [s.strip() for s in args.styles.split(",") if s.strip()]
+    if args.out is None:              # e.g. calving_events_highres_sheet_collapse_stack_topple.mp4
+        suffix = "".join(f"_{s}" for s in styles)
+        args.out = vt.OUT_DIR / f"calving_events_highres{suffix}.mp4"
     ev = load_events(args.source, styles, args.min_area, args.min_area_m2)
     if ev.empty:
         raise SystemExit("No events to include (check --source, --styles, --min-area).")

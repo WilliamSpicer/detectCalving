@@ -195,6 +195,29 @@ The mask is saved as a polygon in full-resolution pixels (`preprocess/glacierMas
 An old 1920×1080 mask PNG can be converted instead of redrawn:
 `python createMask.py --from-legacy output/glacierMask.png --frame <frame it was drawn on>`.
 
+#### Optional: stable-ground mask
+```bash
+python createMask.py --stable
+```
+If mountains, rock or land are in view, outline them: detection then steadies the camera on
+ground that never moves, rather than on the ice front, which itself changes during calving.
+The tool opens the glacier mask's reference frame (both masks must use the same frame) and
+shows the ice-front mask in red. Draw one or more areas: click the outline of an area, press
+`N` to start the next, `Enter` or `Q` to save. Include some sky along skylines (the sharp
+edges are what alignment uses), and leave out glacier ice, water, snow patches that may
+melt, and clouds. Check `preprocess/stableMask_preview.jpg`; a warning is printed if an area
+overlaps the ice front.
+
+On the busy Tunabreen test half hour, aligning on stable ground removed 5 of the 6 false
+detections at a 5 m² threshold (including all three from one frame where the camera
+shook) and kept all 7 calving events.
+
+Where no stable ground is in view, skip this step: detection then aligns on the ice front
+and the strip above it. `detection.align_region` in the deployment config (or
+`--align-region`) chooses: `auto` (default; stable ground if `stableMask.json` exists),
+`stable` (stop if it is missing) or `front` (ignore it). Changing the alignment rebuilds the
+cache.
+
 ### 3. Detect calving events (`autoDetect/detectCalvingEvents.py`)
 ```bash
 cd ../autoDetect
@@ -202,8 +225,9 @@ python detectCalvingEvents.py
 ```
 - **Pass 1** reads each usable raw image once at 1/4 resolution, aligns it to the mask's
   reference frame (removing camera shake and slow drift), and caches the ice-front crop
-  in `cache/`. Alignment compares edge images rather than brightness, so it stays reliable
-  when the sun is low. This takes about 12 min for 54,000 images; an interrupted run
+  in `cache/`. Alignment uses the stable-ground mask if there is one, otherwise the ice
+  front and the strip above it, and compares edge images rather than brightness, so it
+  stays reliable when the sun is low. This takes about 12 min for 54,000 images; an interrupted run
   resumes where it stopped.
 - **Pass 2** compares, for every frame, the median of the 3 frames before with the median of
   the 3 frames from that point on. It never compares across a gap. Brightness is normalised
@@ -224,6 +248,24 @@ python detectCalvingEvents.py
 | `events_hourly.csv` | Events per clock hour, hours observed, and **events per observed hour** |
 | `frame_scores.csv` | Score (largest changed area) of every frame and how many areas were flagged, for tuning |
 | `detection_meta.json` | Settings used for the run |
+
+**Watch the events** with `python makeEventAnimations.py`: a short looping animation per
+event, from a few frames before the change to a few after, cropped from the full-resolution
+images and steadied (left), next to the change since the first frame (right; change on the
+water is dimmed). Falling ice, a collapsing face or a plume is easy to tell from a moving
+shadow edge or drifting brash ice. Open `autoDetect/event_animations/index.html` in a web
+browser to scroll through all events with their preview images. Files are animated WebP
+(about 0.7 MB each; also open in VS Code); `--format gif` or `--format mp4` for other
+players, `--events 3,7` or `--min-area-m2 20` to make only some. The review tool
+(step 4) shows the same frames, looping, while you label.
+
+**Check the alignment** after a run with `python checkAlignment.py`. It writes, to
+`autoDetect/alignment_check/`: a plot of the camera shift over the record
+(`alignment_shifts.png`: slow drift is normal, sudden jumps mean the camera was knocked, red
+marks are frames that could not be aligned), and before/after close-ups for a few frames
+(`alignment_examples.jpg`: edges of the frame in cyan and of the reference frame in red,
+white where they agree; aligned close-ups should be white). `--frames 108CANON/IMG_6371,...`
+shows chosen frames, e.g. ones behind a suspicious event.
 
 Try it on a short period first:
 `python detectCalvingEvents.py --start 2026-07-29T12:00 --end 2026-07-29T14:00`.
@@ -323,7 +365,9 @@ a gap) at 3456×2304, at 3 fps (`--fps` to change). A box marks the event, or th
 you clicked during review. Small events also get an enlarged full-resolution inset in the
 top right.
 Writes `calving_events_highres.mp4` and `calving_events_highres_index.csv` (where each
-event starts in the video, in seconds). Use `--height 1080` or `--bitrate` for a smaller
+event starts in the video, in seconds). With `--styles`, the styles are added to both names
+(e.g. `calving_events_highres_sheet_collapse_stack_topple.mp4`), so movies of different
+styles do not overwrite each other; `--out` sets a name of your own. Use `--height 1080` or `--bitrate` for a smaller
 file; at the default 40 Mbit/s the movie is about 5 MB per second of video.
 
 ## Legacy scripts (`legacy/`)

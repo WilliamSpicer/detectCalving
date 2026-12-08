@@ -51,3 +51,6 @@ detection:
   min_area_px: 800                # smallest changed area flagged, full-resolution px
   min_area_m2:                    # if set, used instead of min_area_px (needs the scale)
   k_sigma: 5                      # change threshold in units of the frame's noise
+  align_region: auto              # steady the camera on: auto = stable ground if
+                                  # stableMask.json exists (createMask.py --stable),
+                                  # else the ice front; or stable / front

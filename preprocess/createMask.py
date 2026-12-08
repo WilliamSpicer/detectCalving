@@ -1,23 +1,37 @@
 #!/usr/bin/env python3
 """
-Draw the glacier-front mask used by autoDetect/detectCalvingEvents.py.
+Draw the masks used by autoDetect/detectCalvingEvents.py.
 
-The mask is a polygon in FULL-RESOLUTION pixel coordinates of the raw images,
-so it works at any processing scale. Run buildManifest.py first.
+  glacier-front mask (required)   the ice face to search for calving
+  stable-ground mask (optional)   areas that never move (mountains, rock, land),
+                                  used to steady the camera instead of the ice
+                                  front. Leave it out where no stable ground is in
+                                  view; the detector then aligns on the ice front
+                                  and the strip above it, as before.
+
+Masks are polygons in FULL-RESOLUTION pixel coordinates of the raw images, so they
+work at any processing scale. Run buildManifest.py first.
 
 Outputs (in the preprocess output folder: work_dir/preprocess, or ./output):
   glacierMask.json          polygon, reference frame and image size
   glacierMask_preview.jpg   the polygon drawn on the reference frame (check it!)
+  stableMask.json           stable-ground polygons (--stable)
+  stableMask_preview.jpg    both masks drawn on the reference frame
 
 Usage:
   python createMask.py                              # draw on the default frame
   python createMask.py --frame 101CANON/IMG_0500    # draw on a chosen frame
+  python createMask.py --stable                     # draw stable ground (after the
+                                                    # glacier mask, on its frame)
   python createMask.py --from-legacy output/glacierMask.png --frame 100CANON/IMG_8909
       convert an old 1920x1080 mask PNG (from the downscaled-image workflow)
   Add --config FILE to choose the deployment (see deployment.py).
+  To stop using the stable-ground mask, delete stableMask.json, or set
+  detection.align_region: front in the deployment config.
 
 Controls while drawing:
   left click  add point            U / Backspace  undo last point
+  N           start another area (--stable only: several areas are allowed)
   + / -       zoom in / out        W / A / S / D  pan
   R           reset                Enter or Q     save and quit
   Esc         quit without saving
@@ -114,14 +128,61 @@ def convert_legacy(png: Path, full_w: int, full_h: int):
     return list(zip(x, y))
 
 
+def save_stable(polys_full, frame_id, full_size, display_img, disp_scale, glacier_poly):
+    """Save the stable-ground polygons, and a preview with both masks."""
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    data = {
+        "polygons_xy_fullres": [[[round(float(x), 1), round(float(y), 1)] for x, y in pg]
+                                for pg in polys_full],
+        "image_width": int(full_size[0]),
+        "image_height": int(full_size[1]),
+        "reference_frame_id": frame_id,
+        "created": pd.Timestamp.now().isoformat(timespec="seconds"),
+    }
+    (OUT_DIR / "stableMask.json").write_text(json.dumps(data, indent=2) + "\n")
+    prev, overlay = display_img.copy(), display_img.copy()
+    g = (np.array(glacier_poly) / disp_scale).round().astype(np.int32)
+    cv2.fillPoly(overlay, [g], (0, 0, 255))
+    for pg in polys_full:
+        cv2.fillPoly(overlay, [(np.array(pg) / disp_scale).round().astype(np.int32)], (0, 200, 0))
+    prev = cv2.addWeighted(overlay, 0.3, prev, 0.7, 0)
+    cv2.polylines(prev, [g], True, (0, 0, 255), 2, cv2.LINE_AA)
+    for pg in polys_full:
+        cv2.polylines(prev, [(np.array(pg) / disp_scale).round().astype(np.int32)], True,
+                      (0, 200, 0), 2, cv2.LINE_AA)
+    cv2.putText(prev, f"{frame_id}  green: stable ground ({len(polys_full)} areas), red: ice front",
+                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.imwrite(str(OUT_DIR / "stableMask_preview.jpg"), prev)
+    print(f"Saved {OUT_DIR / 'stableMask.json'} ({len(polys_full)} areas) and preview "
+          f"{OUT_DIR / 'stableMask_preview.jpg'}")
+
+    # Stable ground must not include the ice front: warn about any overlap
+    W, H = full_size
+    s = 4
+    a = np.zeros((H // s, W // s), np.uint8)
+    b = np.zeros_like(a)
+    cv2.fillPoly(a, [(np.array(glacier_poly) / s).round().astype(np.int32)], 1)
+    for pg in polys_full:
+        cv2.fillPoly(b, [(np.array(pg) / s).round().astype(np.int32)], 1)
+    if (a & b).any():
+        print(f"WARNING: the stable-ground areas overlap the ice-front mask "
+              f"({100 * (a & b).sum() / b.sum():.0f}% of them). Redraw them on ground that "
+              "does not move.", file=sys.stderr)
+
+
 # =================================================================================
 # Interactive drawing (on a 1/4-resolution view; points saved at full resolution)
 # =================================================================================
-def draw_interactive(image):
+def draw_interactive(image, multi=False, fixed_polys=()):
+    """Click polygon points on `image`. Returns a list of polygons (display px), or
+    None if cancelled. multi=True allows several polygons (N starts the next one).
+    fixed_polys are drawn for reference (e.g. the ice-front mask) and not edited."""
     h, w = image.shape[:2]
-    state = {"points": [], "zoom": 1.0, "pan_x": 0, "pan_y": 0}
+    state = {"points": [], "done": [], "zoom": 1.0, "pan_x": 0, "pan_y": 0}
     pan_step = 20
-    win = "Draw glacier mask (click: add, U: undo, +/-: zoom, WASD: pan, R: reset, Enter/Q: save, Esc: cancel)"
+    what = "stable ground (N: next area)" if multi else "glacier mask"
+    win = (f"Draw {what} - click: add, U: undo, +/-: zoom, WASD: pan, R: reset, "
+           "Enter/Q: save, Esc: cancel")
 
     def view_size():
         return int(w / state["zoom"]), int(h / state["zoom"])
@@ -132,7 +193,14 @@ def draw_interactive(image):
         state["pan_y"] = max(0, min(state["pan_y"], h - vh))
         px, py = state["pan_x"], state["pan_y"]
         view = cv2.resize(image[py:py + vh, px:px + vw], (w, h), interpolation=cv2.INTER_LINEAR)
-        pts = [(int((x - px) * w / vw), int((y - py) * h / vh)) for x, y in state["points"]]
+
+        def to_view(poly):
+            return np.array([(int((x - px) * w / vw), int((y - py) * h / vh)) for x, y in poly])
+        for poly in fixed_polys:
+            cv2.polylines(view, [to_view(poly)], True, (0, 0, 255), 1, cv2.LINE_AA)
+        for poly in state["done"]:
+            cv2.polylines(view, [to_view(poly)], True, (0, 200, 0), 2, cv2.LINE_AA)
+        pts = [tuple(p) for p in to_view(state["points"])] if state["points"] else []
         for p in pts:
             cv2.circle(view, p, 4, (0, 0, 255), -1)
         if len(pts) >= 2:
@@ -157,8 +225,12 @@ def draw_interactive(image):
             break
         if key in (ord("u"), 8, 127) and state["points"]:
             state["points"].pop()
+        elif key == ord("n") and multi:
+            if len(state["points"]) >= 3:
+                state["done"].append(state["points"])
+                state["points"] = []
         elif key == ord("r"):
-            state.update(points=[], zoom=1.0, pan_x=0, pan_y=0)
+            state.update(points=[], done=[], zoom=1.0, pan_x=0, pan_y=0)
         elif key in (ord("+"), ord("=")):
             state["zoom"] = min(state["zoom"] * 1.2, 10)
         elif key == ord("-"):
@@ -172,7 +244,10 @@ def draw_interactive(image):
         elif key == ord("s"):
             state["pan_y"] += pan_step
     cv2.destroyAllWindows()
-    return state["points"] if save else None
+    if not save:
+        return None
+    polys = state["done"] + ([state["points"]] if len(state["points"]) >= 3 else [])
+    return polys if multi else (polys[0] if polys else state["points"])
 
 
 def main():
@@ -182,12 +257,26 @@ def main():
                                     "(default: 30 min into the continuous record)")
     ap.add_argument("--from-legacy", type=Path,
                     help="convert an old 1920x1080 glacierMask.png instead of drawing")
+    ap.add_argument("--stable", action="store_true",
+                    help="draw the optional stable-ground mask (used to steady the camera), "
+                         "on the glacier mask's reference frame")
     deployment.add_config_arg(ap)
     args = ap.parse_args()
     global OUT_DIR
     OUT_DIR = deployment.paths(deployment.load(args.config))["preprocess"]
 
     meta, m = load_manifest(OUT_DIR)
+    glacier = None
+    if args.stable:
+        gp = OUT_DIR / "glacierMask.json"
+        if not gp.exists():
+            sys.exit("ERROR: draw the glacier mask first (python createMask.py); the "
+                     "stable-ground mask is drawn on the same reference frame.")
+        glacier = json.loads(gp.read_text())
+        if args.frame and args.frame != glacier["reference_frame_id"]:
+            sys.exit(f"ERROR: the stable-ground mask must be drawn on the glacier mask's "
+                     f"reference frame, {glacier['reference_frame_id']}.")
+        args.frame = glacier["reference_frame_id"]
     frame_id = args.frame or default_frame(m)
     path = frame_path(meta, m, frame_id)
     full = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_4)
@@ -205,6 +294,19 @@ def main():
         pts_full = convert_legacy(args.from_legacy, full_w, full_h)
         save_mask(pts_full, frame_id, (full_w, full_h), f"converted from {args.from_legacy.name}",
                   full, disp_scale)
+        return
+
+    if args.stable:
+        g_disp = [(x / disp_scale, y / disp_scale) for x, y in glacier["polygon_xy_fullres"]]
+        polys = draw_interactive(full, multi=True, fixed_polys=[g_disp])
+        if polys is None:
+            print("Cancelled, nothing saved.")
+        elif not polys:
+            print("Stable-ground mask not saved: need at least one area of 3 or more points.")
+        else:
+            save_stable([[(x * disp_scale, y * disp_scale) for x, y in pg] for pg in polys],
+                        frame_id, (full_w, full_h), full, disp_scale,
+                        glacier["polygon_xy_fullres"])
         return
 
     pts = draw_interactive(full)

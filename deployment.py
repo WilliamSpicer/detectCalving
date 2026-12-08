@@ -34,7 +34,8 @@ DEFAULTS = {
     "clock": {"utc_offset_h": None, "drift_s_per_day": 0.0,
               "drift_ref_camera_time": None, "evidence": ""},
     "scale": {"m_per_px": None, "distance_to_front_m": None, "notes": ""},
-    "detection": {"min_area_px": 800, "min_area_m2": None, "k_sigma": 5.0},
+    "detection": {"min_area_px": 800, "min_area_m2": None, "k_sigma": 5.0,
+                  "align_region": "auto"},
 }
 
 
