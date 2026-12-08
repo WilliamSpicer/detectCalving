@@ -5,7 +5,7 @@ Draw the glacier-front mask used by autoDetect/detectCalvingEvents.py.
 The mask is a polygon in FULL-RESOLUTION pixel coordinates of the raw images,
 so it works at any processing scale. Run buildManifest.py first.
 
-Outputs (in ./output):
+Outputs (in the preprocess output folder: work_dir/preprocess, or ./output):
   glacierMask.json          polygon, reference frame and image size
   glacierMask_preview.jpg   the polygon drawn on the reference frame (check it!)
 
@@ -14,6 +14,7 @@ Usage:
   python createMask.py --frame 101CANON/IMG_0500    # draw on a chosen frame
   python createMask.py --from-legacy output/glacierMask.png --frame 100CANON/IMG_8909
       convert an old 1920x1080 mask PNG (from the downscaled-image workflow)
+  Add --config FILE to choose the deployment (see deployment.py).
 
 Controls while drawing:
   left click  add point            U / Backspace  undo last point
@@ -31,17 +32,17 @@ import cv2
 import numpy as np
 import pandas as pd
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-OUT_DIR = SCRIPT_DIR / "output"
-MASK_JSON = OUT_DIR / "glacierMask.json"
-PREVIEW = OUT_DIR / "glacierMask_preview.jpg"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import deployment  # noqa: E402
+
+OUT_DIR = None                 # preprocess output folder, set in main() from the config
 DEFAULT_FRAME_DELAY_MIN = 30   # default frame: 30 min into the continuous record
 
 
 # =================================================================================
 # Manifest helpers
 # =================================================================================
-def load_manifest(out_dir: Path = OUT_DIR):
+def load_manifest(out_dir: Path):
     meta_path = out_dir / "manifest_meta.json"
     if not meta_path.exists():
         sys.exit(f"ERROR: {meta_path} not found. Run buildManifest.py first.")
@@ -72,6 +73,7 @@ def frame_path(meta, m, frame_id: str) -> Path:
 # =================================================================================
 def save_mask(points_full, frame_id, full_size, source, display_img, disp_scale):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    mask_json, preview = OUT_DIR / "glacierMask.json", OUT_DIR / "glacierMask_preview.jpg"
     poly = [[round(float(x), 1), round(float(y), 1)] for x, y in points_full]
     data = {
         "polygon_xy_fullres": poly,
@@ -81,7 +83,7 @@ def save_mask(points_full, frame_id, full_size, source, display_img, disp_scale)
         "source": source,
         "created": pd.Timestamp.now().isoformat(timespec="seconds"),
     }
-    MASK_JSON.write_text(json.dumps(data, indent=2) + "\n")
+    mask_json.write_text(json.dumps(data, indent=2) + "\n")
     prev = display_img.copy()
     pts = (np.array(points_full) / disp_scale).round().astype(np.int32)
     overlay = prev.copy()
@@ -90,8 +92,8 @@ def save_mask(points_full, frame_id, full_size, source, display_img, disp_scale)
     cv2.polylines(prev, [pts], True, (0, 0, 255), 2, cv2.LINE_AA)
     cv2.putText(prev, f"{frame_id}  ({len(poly)} points)", (10, 30),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2, cv2.LINE_AA)
-    cv2.imwrite(str(PREVIEW), prev)
-    print(f"Saved {MASK_JSON} ({len(poly)} points) and preview {PREVIEW}")
+    cv2.imwrite(str(preview), prev)
+    print(f"Saved {mask_json} ({len(poly)} points) and preview {preview}")
 
 
 def convert_legacy(png: Path, full_w: int, full_h: int):
@@ -180,9 +182,12 @@ def main():
                                     "(default: 30 min into the continuous record)")
     ap.add_argument("--from-legacy", type=Path,
                     help="convert an old 1920x1080 glacierMask.png instead of drawing")
+    deployment.add_config_arg(ap)
     args = ap.parse_args()
+    global OUT_DIR
+    OUT_DIR = deployment.paths(deployment.load(args.config))["preprocess"]
 
-    meta, m = load_manifest()
+    meta, m = load_manifest(OUT_DIR)
     frame_id = args.frame or default_frame(m)
     path = frame_path(meta, m, frame_id)
     full = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_4)

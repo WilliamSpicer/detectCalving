@@ -12,7 +12,7 @@ For each event (in time order):
     ice falls are visible;
   - the UTC time and image name on every frame.
 
-Needs: manualReview/output/events_reviewed.csv (from manualReviewCalving.py).
+Needs: events_reviewed.csv (from manualReviewCalving.py).
 Use --source detected to make a movie of the detected events before reviewing.
 
 Usage
@@ -20,8 +20,9 @@ Usage
   python createHighResCalvingMovie.py --styles sheet_collapse,stack_topple
   python createHighResCalvingMovie.py --source detected --min-area 1500
   python createHighResCalvingMovie.py --height 1080         # smaller file
+  Add --config FILE to choose the deployment (see deployment.py).
 
-Outputs (in ./output)
+Outputs (in work_dir/postprocess, or ./output)
   calving_events_highres.mp4          the movie
   calving_events_highres_index.csv    where each event starts in the movie (seconds)
 """
@@ -134,7 +135,7 @@ def _render(job):
 
 
 # ---------------------------------------------------------------- main
-def load_events(source, styles, min_area):
+def load_events(source, styles, min_area, min_area_m2=None):
     if source == "reviewed":
         p = vt.REVIEW_DIR / "events_reviewed.csv"
         if not p.exists():
@@ -150,7 +151,11 @@ def load_events(source, styles, min_area):
             raise SystemExit(f"ERROR: {p} not found. Run autoDetect/detectCalvingEvents.py first.")
         ev = pd.read_csv(p)
         ev["calving_style"] = "not reviewed"
+    if "peak_area_m2" not in ev:
+        ev["peak_area_m2"] = np.nan                  # events from an older detection run
     ev = ev[ev["peak_area_px"] >= min_area]
+    if min_area_m2 is not None:
+        ev = ev[ev["peak_area_m2"] >= min_area_m2]
     return ev.sort_values("t_peak_utc").reset_index(drop=True)
 
 
@@ -161,19 +166,26 @@ def main():
                     help="reviewed calving events (default) or all detected events")
     ap.add_argument("--styles", default="",
                     help="comma-separated calving styles to include (default: all calving)")
-    ap.add_argument("--min-area", type=float, default=0, help="only events at least this big")
+    ap.add_argument("--min-area", type=float, default=0,
+                    help="only events at least this big (full-res px)")
+    ap.add_argument("--min-area-m2", type=float, default=None,
+                    help="only events at least this big in m2 (needs the image scale)")
     ap.add_argument("--fps", type=float, default=3, help="video frame rate (default 3)")
     ap.add_argument("--height", type=int, default=2304,
                     help="video height in px (default 2304 = 3456x2304, the largest H.264 "
                          "size for these 3:2 images)")
     ap.add_argument("--no-align", action="store_true", help="do not steady camera movement")
-    ap.add_argument("--out", type=Path, default=vt.OUT_DIR / "calving_events_highres.mp4")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="output file (default: calving_events_highres.mp4 in the output folder)")
+    vt.deployment.add_config_arg(ap)
     ap.add_argument("--bitrate", default="40M")
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 2)))
     args = ap.parse_args()
 
+    vt.configure(args.config)
+    args.out = args.out or vt.OUT_DIR / "calving_events_highres.mp4"
     styles = [s.strip() for s in args.styles.split(",") if s.strip()]
-    ev = load_events(args.source, styles, args.min_area)
+    ev = load_events(args.source, styles, args.min_area, args.min_area_m2)
     if ev.empty:
         raise SystemExit("No events to include (check --source, --styles, --min-area).")
     meta, m = vt.load_manifest()
@@ -210,7 +222,9 @@ def main():
                          repeat=card_repeat,
                          card_lines=[(f"Event {e['event_id']}", 2.0), (style, 1.4),
                                      (t_peak.strftime("%Y-%m-%d %H:%M:%S UTC"), 1.1),
-                                     (f"area {int(e['peak_area_px']):,} px", 0.8)]))
+                                     (f"area {int(e['peak_area_px']):,} px"
+                                      + (f"  ({e['peak_area_m2']:,.0f} m2)"
+                                         if pd.notna(e["peak_area_m2"]) else ""), 0.8)]))
         n_frames += card_repeat
         for i in range(lo, hi + 1):
             r = use.iloc[i]

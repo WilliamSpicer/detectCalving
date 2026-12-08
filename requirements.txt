@@ -12,3 +12,4 @@ pandas>=2.1
 opencv-python>=4.8       # cv2: image I/O, mask drawing, review windows
 scikit-image>=0.22       # SSIM in autoDetect/autoDetectCalving.py
 matplotlib>=3.8          # coverage figure in preprocess/plotCoverage.py
+pyyaml>=6.0              # deployment.yaml (deployment.py)

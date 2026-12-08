@@ -14,12 +14,23 @@ import cv2
 import numpy as np
 import pandas as pd
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PREP_DIR = (SCRIPT_DIR / "../preprocess/output").resolve()
-DETECT_DIR = (SCRIPT_DIR / "../autoDetect/output").resolve()
-REVIEW_DIR = (SCRIPT_DIR / "../manualReview/output").resolve()
-OUT_DIR = SCRIPT_DIR / "output"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import deployment  # noqa: E402
+
 ALIGN_SCALE = 4          # detection shifts are stored at 1/4 resolution
+
+# Folders of the other steps: set by configure() from the deployment config
+PREP_DIR = DETECT_DIR = REVIEW_DIR = OUT_DIR = None
+
+
+def configure(config_path=None):
+    """Read the deployment config and set the input/output folders. Call first."""
+    global PREP_DIR, DETECT_DIR, REVIEW_DIR, OUT_DIR
+    cfg = deployment.load(config_path)
+    P = deployment.paths(cfg)
+    PREP_DIR, DETECT_DIR, REVIEW_DIR, OUT_DIR = (P["preprocess"], P["detect"], P["review"],
+                                                 P["postprocess"])
+    return cfg
 
 
 # ------------------------------------------------------------------ inputs

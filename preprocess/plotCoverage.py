@@ -14,10 +14,11 @@ manifest_segments.csv) and writes, in the same folder:
                                observed.
 
 buildManifest.py calls this automatically; it can also be run on its own:
-  python plotCoverage.py [--out-dir ./output]
+  python plotCoverage.py [--config FILE] [--out-dir DIR]
 """
 
 import argparse
+import sys
 from pathlib import Path
 
 import matplotlib
@@ -28,8 +29,6 @@ import numpy as np
 import pandas as pd
 from matplotlib.patches import Patch
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-OUT_DIR = SCRIPT_DIR / "output"
 
 # The continuous timelapse starts at the first segment with at least this many
 # frames. Earlier segments are setup test shots and are drawn but not counted.
@@ -91,7 +90,7 @@ def hourly_coverage(m, record_start, record_end, interval_s):
     return df, hours
 
 
-def plot(out_dir: Path = OUT_DIR, title_site: str = "Wahlenberg camera"):
+def plot(out_dir: Path, title_site: str = "Timelapse camera"):
     out_dir = Path(out_dir)
     m, gaps, seg = load(out_dir)
     interval_s = float(m.loc[~m["gap_before"] & m["dt_s"].notna(), "dt_s"].median())
@@ -191,5 +190,12 @@ def plot(out_dir: Path = OUT_DIR, title_site: str = "Wahlenberg camera"):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
-    plot(ap.parse_args().out_dir)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import deployment
+    deployment.add_config_arg(ap)
+    ap.add_argument("--out-dir", type=Path, default=None,
+                    help="folder with manifest.csv (default: from the deployment config)")
+    args = ap.parse_args()
+    cfg = deployment.load(args.config)
+    plot(args.out_dir or deployment.paths(cfg)["preprocess"],
+         title_site=f"{cfg['site'] or 'Timelapse'} camera")

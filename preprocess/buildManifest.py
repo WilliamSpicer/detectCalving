@@ -8,28 +8,30 @@ every later step (detection, review, movies). One row per raw image, keyed by
 shift the frame -> file mapping.
 
 What it does
-  1. Lists every JPG in RAW_DIR/1*CANON (ignores macOS "._" files).
+  1. Lists every JPG in <raw_dir>/1*CANON (ignores macOS "._" files).
   2. Reads capture time (+ sub-seconds) and exposure settings with ONE exiftool
      call per folder (cached in output/exif_raw.csv; use --refresh-exif to redo).
-  3. Converts camera time -> UTC (see CAMERA CLOCK below).
+  3. Converts camera time -> UTC, using the clock settings of the deployment
+     config (deployment.yaml: clock.utc_offset_h, drift; see readME.md).
   4. Checks each file is a complete JPEG (quick check: size + start/end markers;
      --full-decode also decodes every image with OpenCV). Failed checks are
      retried once to rule out a drive read hiccup.
   5. Flags time gaps, dropped frames, non-increasing times and exposure changes.
 
-Outputs (in OUT_DIR)
+Outputs (in the preprocess output folder: work_dir/preprocess, or ./output)
   manifest.csv          one row per raw image (see column notes at the bottom)
   manifest_gaps.csv     one row per time gap
   manifest_segments.csv continuous capture segments between gaps
   manifest_report.txt   human-readable summary
-  manifest_meta.json    settings used (raw image folder, UTC offset, interval), read by
-                        later steps
+  manifest_meta.json    settings used (raw image folder, UTC offset, interval, camera),
+                        read by later steps
   coverage.png/.pdf     coverage and gap figure, plus coverage_hourly.csv
                         (made by plotCoverage.py; skip with --no-plot)
 
 Run (inside the project virtual environment, see readME.md):
-  python buildManifest.py [--raw-dir DIR] [--utc-offset H] [--full-decode]
-                          [--refresh-exif] [--no-plot]
+  python buildManifest.py [--config FILE] [--raw-dir DIR] [--utc-offset H]
+                          [--full-decode] [--refresh-exif] [--no-plot]
+Command-line options override the deployment config.
 """
 
 import argparse
@@ -45,36 +47,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import deployment  # noqa: E402
+
 # =================================================================================
 # Config
 # =================================================================================
-SCRIPT_DIR = Path(__file__).resolve().parent
-RAW_DIR = (SCRIPT_DIR / "../../raw-images").resolve()
-OUT_DIR = SCRIPT_DIR / "output"
 FOLDER_GLOB = "1*CANON"
 
-# ---------------------------------------------------------------------------------
 # CAMERA CLOCK -> UTC
-# The camera clock was set by hand to Svalbard local summer time (CEST, UTC+2).
-# Ignore the Canon EXIF zone tags (TimeZone +00:00, City London, DST Off): only
-# the clock was changed, not the zone setting.
-# Evidence (checked 2026-11-29):
-#   - Camera: test shots 13:32-13:49, 3 s timelapse starts 13:50:41 (IMG_8313).
-#   - Phone setup photos are tagged GMT+02:00: 14:01, and 14:34 when leaving
-#     with the camera already running.
-#   - Field note: camera "operational at 13:10".
-#   - With UTC+1 the timelapse would start at 14:50 local, after we left. Only
-#     UTC+2 fits all three sources.
-# UTC = camera time - CAMERA_CLOCK_UTC_OFFSET_H - clock drift correction
-# (The old createTimestamps.py subtracted 1 h, which was wrong.)
-# ---------------------------------------------------------------------------------
-CAMERA_CLOCK_UTC_OFFSET_H = 2.0
-
-# Optional linear clock drift. Set CLOCK_DRIFT_S_PER_DAY when you have a second
-# reference time (e.g. a GPS/phone clock photographed at retrieval). Positive =
-# the camera clock runs fast. Drift is zero at DRIFT_REF_CAMERA_TIME.
-CLOCK_DRIFT_S_PER_DAY = 0.0
-DRIFT_REF_CAMERA_TIME = "2026-07-29 13:50:41"
+# UTC = camera time - clock.utc_offset_h - drift correction, with the settings
+# (and the evidence for them) in the deployment config. Drift is linear in time,
+# positive = camera clock fast, and zero at clock.drift_ref_camera_time (default:
+# the first image). Ignore the Canon EXIF zone tags: usually only the clock is set.
 
 # Gap / dropped-frame detection
 GAP_MIN_S = 10.0          # an interval longer than this is a gap...
@@ -94,9 +79,9 @@ EXPOSURE_MEDIAN_WINDOW = 41   # frames, centred
 CANON_COUNTER_MAX = 9999
 
 # Quick JPEG integrity check
-MIN_FILE_BYTES = 100_000  # full-size 700D JPEGs are ~5-9 MB
+MIN_FILE_BYTES = 100_000  # full-size 600D/700D JPEGs are ~5-9 MB
 EXIF_TAGS = ["DateTimeOriginal", "SubSecTimeOriginal", "ExposureTime",
-             "ISO", "FNumber", "ImageWidth", "ImageHeight"]
+             "ISO", "FNumber", "ImageWidth", "ImageHeight", "Model", "FocalLength"]
 
 
 # =================================================================================
@@ -200,6 +185,28 @@ def parse_camera_time(dto: pd.Series, subsec: pd.Series) -> pd.Series:
     return t
 
 
+def check_camera(df: pd.DataFrame, cam: dict):
+    """Compare the camera model and focal length in EXIF with the deployment config.
+    Returns (model, focal length) as found in EXIF (None if not available)."""
+    model = focal = None
+    if "Model" in df and df["Model"].notna().any():
+        model = df["Model"].dropna().mode().iloc[0]
+        if cam["model"] and str(cam["model"]).strip().lower() != str(model).strip().lower():
+            print(f"WARNING: EXIF camera model is '{model}', deployment config says "
+                  f"'{cam['model']}'.", file=sys.stderr)
+    if "FocalLength" in df:
+        fl = pd.to_numeric(df["FocalLength"], errors="coerce").dropna()
+        if len(fl):
+            focal = float(fl.mode().iloc[0])
+            if cam["focal_length_mm"] and abs(focal - float(cam["focal_length_mm"])) > 0.5:
+                print(f"WARNING: EXIF focal length is {focal:g} mm, deployment config says "
+                      f"{cam['focal_length_mm']} mm.", file=sys.stderr)
+    if model is None and focal is None:
+        print("(Camera model and focal length not in the cached EXIF table; "
+              "run with --refresh-exif to check them against the config.)")
+    return model, focal
+
+
 def fmt_utc(t: pd.Series) -> pd.Series:
     out = t.dt.strftime("%Y-%m-%dT%H:%M:%S.%f").str[:-4] + "Z"   # centiseconds
     return out.where(t.notna(), "")
@@ -211,25 +218,42 @@ def fmt_utc(t: pd.Series) -> pd.Series:
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--raw-dir", type=Path, default=RAW_DIR)
-    ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
+    deployment.add_config_arg(ap)
+    ap.add_argument("--raw-dir", type=Path, default=None,
+                    help="folder containing the 1*CANON folders (default: raw_dir in the config)")
+    ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--refresh-exif", action="store_true", help="re-run exiftool")
     ap.add_argument("--full-decode", action="store_true",
                     help="also decode every image with OpenCV (slower, reads all data)")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     ap.add_argument("--no-plot", action="store_true", help="skip the coverage figure")
-    ap.add_argument("--utc-offset", type=float, default=CAMERA_CLOCK_UTC_OFFSET_H,
-                    help="hours the camera clock was ahead of UTC (default %(default)s; "
-                         "see CAMERA CLOCK notes in this script)")
-    ap.add_argument("--drift", type=float, default=CLOCK_DRIFT_S_PER_DAY,
-                    help="camera clock drift in s/day, positive = fast (default %(default)s)")
+    ap.add_argument("--utc-offset", type=float, default=None,
+                    help="hours the camera clock was ahead of UTC "
+                         "(default: clock.utc_offset_h in the config)")
+    ap.add_argument("--drift", type=float, default=None,
+                    help="camera clock drift in s/day, positive = fast "
+                         "(default: clock.drift_s_per_day in the config)")
     args = ap.parse_args()
-    utc_offset_h, drift_s_per_day = args.utc_offset, args.drift
-    raw_dir, out_dir = args.raw_dir.resolve(), args.out_dir
+    cfg = deployment.load(args.config)
+    clock = cfg["clock"]
+    utc_offset_h = args.utc_offset if args.utc_offset is not None else clock["utc_offset_h"]
+    if utc_offset_h is None:
+        sys.exit("ERROR: the camera clock's UTC offset is not set. Establish it (see "
+                 "'Camera clock and UTC' in readME.md), then set clock.utc_offset_h in "
+                 "deployment.yaml, or pass --utc-offset.")
+    utc_offset_h = float(utc_offset_h)
+    drift_s_per_day = float(args.drift if args.drift is not None
+                            else clock["drift_s_per_day"] or 0.0)
+    raw_dir = (args.raw_dir or cfg["raw_dir"]).resolve()
+    out_dir = args.out_dir or deployment.paths(cfg)["preprocess"]
     out_dir.mkdir(parents=True, exist_ok=True)
+    if not raw_dir.is_dir():
+        sys.exit(f"ERROR: raw image folder {raw_dir} not found.")
 
     # 1. Files ----------------------------------------------------------------
     files = list_raw_files(raw_dir)
+    if files.empty:
+        sys.exit(f"ERROR: no JPGs in {raw_dir}/{FOLDER_GLOB}.")
     folders = sorted(files["folder"].unique())
     print(f"Found {len(files)} JPGs in {len(folders)} folders under {raw_dir}")
 
@@ -238,6 +262,7 @@ def main():
     exif = exif.rename(columns={"SourceFile": "path"})
     df = files.merge(exif, on="path", how="left")
     df["exif_ok"] = df["DateTimeOriginal"].notna()
+    exif_model, exif_focal = check_camera(df, cfg["camera"])
 
     # 3. Integrity --------------------------------------------------------------
     mode = "full decode" if args.full_decode else "quick"
@@ -252,7 +277,8 @@ def main():
 
     # 4. Times ------------------------------------------------------------------
     df["t_camera"] = parse_camera_time(df["DateTimeOriginal"], df["SubSecTimeOriginal"])
-    ref = pd.Timestamp(DRIFT_REF_CAMERA_TIME)
+    ref = (pd.Timestamp(clock["drift_ref_camera_time"]) if clock["drift_ref_camera_time"]
+           else df["t_camera"].min())
     drift_s = drift_s_per_day * (df["t_camera"] - ref).dt.total_seconds() / 86400.0
     df["t_utc"] = (df["t_camera"] - pd.Timedelta(hours=utc_offset_h)
                    - pd.to_timedelta(drift_s, unit="s"))
@@ -285,7 +311,7 @@ def main():
 
     # Files missing according to the camera's file counter. The counter only
     # advances when an image is taken, so skipped numbers are images the camera
-    # took (or tried to write) that are not in RAW_DIR.
+    # took (or tried to write) that are not in the raw folder.
     num = pd.to_numeric(df["filename"].str.extract(r"(\d+)", expand=False), errors="coerce")
     prev_num, same_folder = num.shift(), df["folder"] == df["folder"].shift()
     skipped = np.where(same_folder, num - prev_num - 1,
@@ -371,9 +397,13 @@ def main():
     lines = [
         "Manifest report",
         "===============",
+        f"Site                    : {cfg['site'] or '-'}   (config: {cfg['config_path'] or 'none'})",
         f"Raw dir                 : {raw_dir}",
+        f"Camera (EXIF)           : {exif_model or '?'}, "
+        f"{f'{exif_focal:g} mm' if exif_focal else '? mm'}",
         f"Images                  : {len(out)}  (usable {int(out['usable'].sum())})",
-        f"Camera clock            : UTC{utc_offset_h:+g} h, drift {drift_s_per_day:g} s/day",
+        f"Camera clock            : UTC{utc_offset_h:+g} h, drift {drift_s_per_day:g} s/day"
+        f" (zero at {ref})",
         f"Time range (UTC)        : {fmt_utc(df['t_utc'].dropna().iloc[[0]]).iloc[0]}  ->  "
         f"{fmt_utc(df['t_utc'].dropna().iloc[[-1]]).iloc[0]}",
         f"Median interval         : {median_dt:.2f} s   (gap threshold {gap_threshold:.1f} s)",
@@ -382,7 +412,7 @@ def main():
           gaps_out.groupby("cause")["gap_s"].agg(["size", "sum"])
           .assign(sum=lambda x: x["sum"] / 3600).iterrows()],
         f"Files missing (counter) : {int(out['files_missing_before'].sum())} "
-        "(camera file numbers with no file in RAW_DIR; check the original SD cards)",
+        "(camera file numbers with no file in the raw folder; check the original SD cards)",
         f"Segments                : {len(seg)}",
         f"Dropped frames (est.)   : {int(out['est_missing_before'].sum())} "
         f"in {int((out['est_missing_before'] > 0).sum())} places inside segments",
@@ -403,10 +433,14 @@ def main():
     (out_dir / "manifest_report.txt").write_text(report + "\n", encoding="utf-8")
     print("\n" + report)
     meta = {
+        "site": cfg["site"],
+        "config": cfg["config_path"],
         "raw_dir": str(raw_dir),
+        "camera_model": exif_model,
+        "focal_length_mm": exif_focal,
         "camera_clock_utc_offset_h": utc_offset_h,
         "clock_drift_s_per_day": drift_s_per_day,
-        "drift_ref_camera_time": DRIFT_REF_CAMERA_TIME,
+        "drift_ref_camera_time": str(ref),
         "median_interval_s": round(median_dt, 3),
         "gap_threshold_s": round(gap_threshold, 3),
         "n_images": int(len(out)),
@@ -420,7 +454,7 @@ def main():
     if not args.no_plot:
         try:
             from plotCoverage import plot as plot_coverage
-            plot_coverage(out_dir)
+            plot_coverage(out_dir, title_site=f"{cfg['site'] or 'Timelapse'} camera")
         except Exception as e:      # never lose the manifest over a plotting problem
             print(f"Coverage figure failed ({e}); run plotCoverage.py separately.",
                   file=sys.stderr)
@@ -438,8 +472,8 @@ if __name__ == "__main__":
 #   gap_before         dt_s above the gap threshold
 #   est_missing_before frames probably missing just before this one (inside a segment)
 #   files_missing_before camera file-counter numbers skipped before this file
-#                      (images the camera took that are not in RAW_DIR)
+#                      (images the camera took that are not in the raw folder)
 #   exposure_outlier   far longer exposure than neighbours (blown-out frame); not usable
 #   ev100, d_ev        exposure value at ISO 100 and change from the previous frame
 #   exposure_change    |d_ev| >= EXPOSURE_CHANGE_EV: expect a brightness step
-#   usable             decodes OK and has a capture time
+#   usable             decodes OK, has a capture time and is not an exposure outlier

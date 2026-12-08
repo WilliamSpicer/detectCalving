@@ -16,7 +16,8 @@ Usage
   python createTimelapseVideo.py --start 2026-07-30T02:00 --end 2026-07-30T03:00
   python createTimelapseVideo.py --step 10                # every 10th image (quick look)
 
-Output: output/timelapse_complete.mp4 (or the name given with --out)
+Output: timelapse_complete.mp4 in work_dir/postprocess or ./output (or --out)
+Add --config FILE to choose the deployment (see deployment.py).
 """
 
 import argparse
@@ -58,10 +59,14 @@ def main():
     ap.add_argument("--step", type=int, default=1, help="use every Nth image (default 1)")
     ap.add_argument("--title", default="", help="text shown in the top-left corner")
     ap.add_argument("--no-align", action="store_true", help="do not steady camera drift")
-    ap.add_argument("--out", type=Path, default=vt.OUT_DIR / "timelapse_complete.mp4")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="output file (default: timelapse_complete.mp4 in the output folder)")
+    vt.deployment.add_config_arg(ap)
     ap.add_argument("--bitrate", default="12M")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     args = ap.parse_args()
+    vt.configure(args.config)
+    args.out = args.out or vt.OUT_DIR / "timelapse_complete.mp4"
 
     meta, m = vt.load_manifest()
     raw_dir = Path(meta["raw_dir"])

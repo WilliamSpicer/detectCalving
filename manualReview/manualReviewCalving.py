@@ -21,14 +21,17 @@ Keys (one key per event: labelling saves and moves on)
   + / -         zoom out / in             p  pause or play the animation
   q / Esc       save and quit
 
-Labels are saved to output/events_reviewed.csv after every key that changes one,
+Labels are saved to events_reviewed.csv (in work_dir/manualReview, or ./output)
+after every key that changes one,
 so you can quit at any time and resume later. Labels are matched to events by
 peak frame and position, so re-running detection with new settings keeps them.
 
 Usage
   python manualReviewCalving.py                     # all events, in time order
   python manualReviewCalving.py --order size        # largest first
-  python manualReviewCalving.py --min-area 1500     # only events at least this big
+  python manualReviewCalving.py --min-area 1500     # only events at least this big (px)
+  python manualReviewCalving.py --min-area-m2 50    # ... or in m2 (needs the image scale)
+  Add --config FILE to choose the deployment (see deployment.py).
 """
 
 import argparse
@@ -42,15 +45,22 @@ import cv2
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import deployment  # noqa: E402
+
 # =================================================================================
 # Config
 # =================================================================================
-SCRIPT_DIR = Path(__file__).resolve().parent
-EVENTS_CSV = SCRIPT_DIR / "../autoDetect/output/events.csv"
-SCORES_CSV = SCRIPT_DIR / "../autoDetect/output/frame_scores.csv"
-PREP_DIR = SCRIPT_DIR / "../preprocess/output"
-OUT_DIR = SCRIPT_DIR / "output"
-OUT_CSV = OUT_DIR / "events_reviewed.csv"
+# Input and output files: set in main() from the deployment config
+EVENTS_CSV = SCORES_CSV = PREP_DIR = OUT_DIR = OUT_CSV = None
+
+
+def set_paths(cfg):
+    global EVENTS_CSV, SCORES_CSV, PREP_DIR, OUT_DIR, OUT_CSV
+    P = deployment.paths(cfg)
+    EVENTS_CSV, SCORES_CSV = P["detect"] / "events.csv", P["detect"] / "frame_scores.csv"
+    PREP_DIR, OUT_DIR = P["preprocess"], P["review"]
+    OUT_CSV = OUT_DIR / "events_reviewed.csv"
 
 STYLES = {"1": "waterline", "2": "ice_fall", "3": "sheet_collapse",
           "4": "stack_topple", "5": "subaqueous",
@@ -81,7 +91,7 @@ def event_key(df):
         df["y"].round().astype(int).astype(str)
 
 
-def load_data(order, min_area):
+def load_data(order, min_area, min_area_m2=None):
     for p, step in [(EVENTS_CSV, "autoDetect/detectCalvingEvents.py"),
                     (PREP_DIR / "manifest_meta.json", "preprocess/buildManifest.py")]:
         if not p.exists():
@@ -113,7 +123,15 @@ def load_data(order, min_area):
     if order == "size":
         ev = ev.sort_values("peak_area_px", ascending=False)
     ev = ev.reset_index(drop=True)
-    view = ev.index[ev["peak_area_px"] >= min_area].tolist()
+    if "peak_area_m2" not in ev:
+        ev["peak_area_m2"] = np.nan                  # events.csv from an older run
+    if min_area_m2 is not None:
+        if ev["peak_area_m2"].isna().all():
+            sys.exit("ERROR: events.csv has no areas in m2: set the image scale in the "
+                     "deployment config and re-run detection, or use --min-area.")
+        view = ev.index[ev["peak_area_m2"] >= min_area_m2].tolist()
+    else:
+        view = ev.index[ev["peak_area_px"] >= min_area].tolist()
 
     m = pd.read_csv(PREP_DIR / "manifest.csv", usecols=["frame_id", "path", "t_utc", "usable",
                                                         "segment_id", "width", "height"])
@@ -334,7 +352,9 @@ class Reviewer:
         done, fp, unsure = self.counts()
         style = e.calving_style or "-"
         cv2.putText(canvas, f"Event {e.event_id}  ({self.i + 1}/{len(self.view)})   "
-                    f"{e.t_peak_utc}   area {int(e.peak_area_px):,} px   "
+                    f"{e.t_peak_utc}   area {int(e.peak_area_px):,} px"
+                    + (f" ({e.peak_area_m2:,.0f} m2)" if pd.notna(e.peak_area_m2) else "")
+                    + "   "
                     f"{int(e.n_flagged_frames)} flagged frames", (10, 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, C_TEXT, 1, cv2.LINE_AA)
         cv2.putText(canvas, f"Label: {style}" + (f"   [{e.review_method}]" if e.review_method else "")
@@ -434,9 +454,13 @@ def main():
                     help="review in time order (default) or largest first")
     ap.add_argument("--min-area", type=float, default=0,
                     help="only show events with at least this area (full-res px)")
+    ap.add_argument("--min-area-m2", type=float, default=None,
+                    help="only show events with at least this area in m2")
+    deployment.add_config_arg(ap)
     args = ap.parse_args()
+    set_paths(deployment.load(args.config))
 
-    ev, view, m, shifts, raw_dir, mask = load_data(args.order, args.min_area)
+    ev, view, m, shifts, raw_dir, mask = load_data(args.order, args.min_area, args.min_area_m2)
     if not view:
         sys.exit("No events to review.")
     if not (OUT_CSV.exists()):

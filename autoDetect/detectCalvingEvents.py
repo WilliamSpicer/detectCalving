@@ -2,9 +2,10 @@
 """
 Detect calving events in the raw timelapse images.
 
-Needs the outputs of the two preprocessing steps:
-  ../preprocess/output/manifest.csv (+ manifest_meta.json)   buildManifest.py
-  ../preprocess/output/glacierMask.json                      createMask.py
+Needs the outputs of the two preprocessing steps (in the preprocess output folder,
+work_dir/preprocess or ../preprocess/output; see deployment.py):
+  manifest.csv (+ manifest_meta.json)   buildManifest.py
+  glacierMask.json                      createMask.py
 
 How it works
   Pass 1 (slow, once): read every usable raw image at 1/4 resolution, align it to
@@ -19,18 +20,21 @@ How it works
      exposure steps and passing cloud shadows cancel out. Changes that persist
      (ice gone, new ice face, a lasting plume) survive the medians; one-frame
      noise (birds, waves, spray) does not. Pixels that changed by more than
-     K_SIGMA x the frame's noise level are grouped into connected areas; the
-     largest area is the frame's score.
-  Events: frames whose largest changed area >= MIN_AREA_FULLRES_PX are grouped
-     into events when they are close in time and position. Each event gets a
+     K_SIGMA x the frame's noise level are grouped into connected areas. Every
+     area above the size threshold is kept, so changes at several places in the
+     same frame (simultaneous events) are all recorded.
+  Events: changed areas above the size threshold (in full-resolution pixels, or
+     in m2 when the deployment config gives the image scale) are grouped into
+     events when they are close in time and position. Each event gets a
      before/after/difference preview image built from the full-resolution files.
 
-Outputs (in ./output)
+Outputs (in work_dir/autoDetect, or ./output)
   events.csv            one row per detected event (times in UTC, positions and
-                        areas in full-resolution pixels of the raw images)
+                        areas in full-resolution pixels of the raw images; areas
+                        also in m2 when the scale is known)
   events_hourly.csv     events per clock hour, with hours actually observed and
                         the rate per observed hour (from coverage_hourly.csv)
-  frame_scores.csv      per-frame scores, for tuning thresholds
+  frame_scores.csv      per-frame scores (largest changed area), for tuning thresholds
   event_previews/       one image per event: before | after | difference
   detection_meta.json   settings used for this run
 
@@ -38,6 +42,8 @@ Usage
   python detectCalvingEvents.py                       # whole record
   python detectCalvingEvents.py --start 2026-07-29T12:00 --end 2026-07-29T14:00
   python detectCalvingEvents.py --min-area 1200       # re-threshold (pass 2 only, fast)
+  python detectCalvingEvents.py --min-area-m2 50      # threshold in m2 (needs the scale)
+Thresholds default to the detection section of the deployment config.
 """
 
 import argparse
@@ -53,14 +59,12 @@ import cv2
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import deployment  # noqa: E402
+
 # =================================================================================
 # Config
 # =================================================================================
-SCRIPT_DIR = Path(__file__).resolve().parent
-PREPROCESS_DIR = (SCRIPT_DIR / "../preprocess/output").resolve()
-OUT_DIR = SCRIPT_DIR / "output"
-CACHE_DIR = SCRIPT_DIR / "cache"
-
 SCALE = 4                       # analyse at 1/4 resolution (JPEG decoder scaling, fast)
 READ_FLAG = cv2.IMREAD_REDUCED_GRAYSCALE_4
 CROP_MARGIN = 24                # px (at 1/4 scale) kept around the mask's bounding box
@@ -78,13 +82,16 @@ MIN_ALIGN_RESPONSE = 0.03       # phase-correlation peak below this = failed ali
 N_BEFORE, N_AFTER = 3, 3        # frames in the before/after medians (need >= 2 each)
 MAX_WINDOW_S = 20.0             # before/after frames must be within this time of frame t
 FLAT_SIGMA = 15                 # px (1/4 scale): blur used to flatten illumination
-K_SIGMA = 5.0                   # change threshold = K_SIGMA x robust noise of the frame
-MIN_ABS_CHANGE = 0.06           # ...but at least a 6% change in normalised brightness
-MIN_AREA_FULLRES_PX = 800       # changed area (full-res px) for a frame to be flagged
+MIN_ABS_CHANGE = 0.06           # change threshold is at least a 6% change in normalised
+                                # brightness (K_SIGMA x noise otherwise; K_SIGMA and the
+                                # minimum area are in the deployment config)
 
 # Grouping flagged frames into events
-MERGE_GAP_S = 15.0              # flagged frames closer than this in time...
-MERGE_DIST_FULLRES_PX = 400     # ...and this in position belong to the same event
+MERGE_GAP_S = 15.0              # changed areas closer than this in time...
+MERGE_DIST_FULLRES_PX = 400     # ...and either this close to the centre of the event's largest area
+MERGE_BOX_GAP_FULLRES_PX = 100  # ...or this close to the event's outline so far belong to the
+                                # same event (the outline keeps large collapses, their debris
+                                # and spreading spray together)
 
 PREVIEW_MIN_W, PREVIEW_MIN_H = 600, 400   # full-res px window around each event
 PREVIEW_PANEL_H = 360
@@ -216,8 +223,9 @@ def run_pass1(frames, raw_dir, geo, ref_path, cache_dir, workers, rebuild):
 # =================================================================================
 # Pass 2: change scores from the cache
 # =================================================================================
-def _init_pass2(stack_path, crop_mask, before, after, k_sigma):
+def _init_pass2(stack_path, crop_mask, before, after, k_sigma, min_blob):
     _G["k_sigma"] = k_sigma
+    _G["min_blob"] = min_blob          # smallest area kept (1/4-scale px)
     _G["stack"] = np.load(stack_path, mmap_mode="r")
     _G["mask"] = crop_mask.astype(bool)
     _G["mask_sub"] = _G["mask"][::2, ::2]
@@ -245,7 +253,12 @@ def _median(rows):
     return np.maximum(np.minimum(x, y), np.minimum(np.maximum(x, y), z))
 
 
+_NO_BLOB = (0, np.nan, np.nan, 0, 0, 0, 0, np.nan, np.nan)
+
+
 def _pass2_one(row):
+    """Returns (frame summary, [every changed area >= min_blob]).
+    The summary describes the frame's largest area (for frame_scores.csv)."""
     b, a = _G["before"][row], _G["after"][row]
     D = _median(a) - _median(b)
     d = D[::2, ::2][_G["mask_sub"]]
@@ -256,14 +269,18 @@ def _pass2_one(row):
     n, lab, stats, cents = cv2.connectedComponentsWithStats(changed, connectivity=8)
     total = int(changed.sum())
     if n <= 1:
-        return row, noise, thr, total, 0, np.nan, np.nan, 0, 0, 0, 0, np.nan, np.nan
-    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    x, y, w, h, area = stats[k]
-    blob = lab == k
-    mean_abs = float(np.abs(D[blob]).mean())
-    signed = float(D[blob].mean())
-    return (row, noise, thr, total, int(area), float(cents[k][0]), float(cents[k][1]),
-            int(x), int(y), int(w), int(h), mean_abs, signed)
+        return (row, noise, thr, total) + _NO_BLOB, []
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    k_max = 1 + int(np.argmax(areas))
+    keep = [1 + int(j) for j in np.flatnonzero(areas >= _G["min_blob"])]
+    info = {}
+    for k in set(keep) | {k_max}:
+        x, y, w, h, area = stats[k]
+        vals = D[y:y + h, x:x + w][lab[y:y + h, x:x + w] == k]
+        info[k] = (int(area), float(cents[k][0]), float(cents[k][1]),
+                   int(x), int(y), int(w), int(h),
+                   float(np.abs(vals).mean()), float(vals.mean()))
+    return (row, noise, thr, total) + info[k_max], [(row,) + info[k] for k in keep]
 
 
 def neighbours(frames):
@@ -284,23 +301,29 @@ def neighbours(frames):
     return before, after
 
 
-def run_pass2(frames, geo, cache_dir, workers, k_sigma):
+BLOB_COLS = ["blob_px", "blob_cx", "blob_cy", "blob_x", "blob_y", "blob_w", "blob_h",
+             "blob_mean_abs_change", "blob_mean_change"]
+
+
+def run_pass2(frames, geo, cache_dir, workers, k_sigma, min_blob):
+    """Per-frame scores, and every changed area of at least min_blob (1/4-scale px)."""
     before, after = neighbours(frames)
     todo = sorted(before)
     print(f"Pass 2: scoring {len(todo)} frames ({len(frames) - len(todo)} lack enough "
           "neighbours in their segment, e.g. at gaps) ...")
     t0 = time.time()
     chunks = [todo[i:i + 500] for i in range(0, len(todo), 500)]
-    out = []
+    out, blobs = [], []
     with Pool(workers, initializer=_init_pass2,
               initargs=(str(cache_dir / "crops_u8.npy"), geo["crop_mask"], before, after,
-                        k_sigma)) as pool:
+                        k_sigma, min_blob)) as pool:
         for res in pool.imap(_pass2_chunk, chunks):
-            out.extend(res)
+            for summary, bl in res:
+                out.append(summary)
+                blobs.extend(bl)
     print(f"  done in {time.time() - t0:.0f} s")
-    cols = ["row", "noise", "threshold", "changed_px", "blob_px", "blob_cx", "blob_cy",
-            "blob_x", "blob_y", "blob_w", "blob_h", "blob_mean_abs_change", "blob_mean_change"]
-    return pd.DataFrame(out, columns=cols), before, after
+    scores = pd.DataFrame(out, columns=["row", "noise", "threshold", "changed_px"] + BLOB_COLS)
+    return scores, pd.DataFrame(blobs, columns=["row"] + BLOB_COLS), before, after
 
 
 def _pass2_chunk(rows):
@@ -310,10 +333,12 @@ def _pass2_chunk(rows):
 # =================================================================================
 # Events
 # =================================================================================
-def to_fullres(scores, geo):
+def to_fullres(scores, geo, mpp_fn=None):
+    """1/4-scale crop coordinates -> full-resolution image px (and m2 if mpp_fn is given)."""
     s2 = SCALE * SCALE
     df = scores.copy()
-    df["changed_area_px"] = df["changed_px"] * s2
+    if "changed_px" in df:
+        df["changed_area_px"] = df["changed_px"] * s2
     df["blob_area_px"] = df["blob_px"] * s2
     df["x"] = (df["blob_cx"] + geo["x0"]) * SCALE
     df["y"] = (df["blob_cy"] + geo["y0"]) * SCALE
@@ -321,58 +346,94 @@ def to_fullres(scores, geo):
     df["bbox_y0"] = (df["blob_y"] + geo["y0"]) * SCALE
     df["bbox_x1"] = df["bbox_x0"] + df["blob_w"] * SCALE
     df["bbox_y1"] = df["bbox_y0"] + df["blob_h"] * SCALE
+    if mpp_fn is not None:
+        df["m_per_px"] = mpp_fn(df["x"].to_numpy())
+        df["blob_area_m2"] = df["blob_area_px"] * df["m_per_px"] ** 2
+    else:
+        df["m_per_px"] = df["blob_area_m2"] = np.nan
     return df
 
 
-def group_events(sc, before, after, min_area, row_to_id):
-    flagged = sc[sc["blob_area_px"] >= min_area].sort_values("t")
+def group_events(bl, sc, before, after, area_col, min_value, row_to_id):
+    """Group changed areas into events.
+
+    bl: one row per changed area (several per frame possible), sc: one row per frame.
+    Areas with area_col >= min_value are flagged. A flagged area joins an open event
+    of the same segment if it is within MERGE_GAP_S of the event's last area, and
+    within MERGE_DIST_FULLRES_PX of the centre of the event's largest area or within
+    MERGE_BOX_GAP_FULLRES_PX of the event's bounding box so far; otherwise it starts
+    a new event. Areas in the same frame far apart therefore become separate events.
+    Returns the events table, and bl with an event_id column (0 = not in an event).
+    """
+    bl = bl.copy()
+    bl["event_id"] = 0
+    flagged = bl[bl[area_col] >= min_value].sort_values(
+        ["t", "blob_area_px"], ascending=[True, False], kind="mergesort")
     events, open_ev = [], []
     for r in flagged.itertuples():
+        open_ev = [e for e in open_ev if (r.t - e["t_last"]).total_seconds() <= MERGE_GAP_S]
         hit = None
         for ev in open_ev:
-            if (ev["segment_id"] == r.segment_id
-                    and (r.t - ev["t_last"]).total_seconds() <= MERGE_GAP_S
-                    and np.hypot(r.x - ev["x"], r.y - ev["y"]) <= MERGE_DIST_FULLRES_PX):
+            if ev["segment_id"] != r.segment_id:
+                continue
+            gx = max(0, r.bbox_x0 - ev["bx1"], ev["bx0"] - r.bbox_x1)
+            gy = max(0, r.bbox_y0 - ev["by1"], ev["by0"] - r.bbox_y1)
+            if (np.hypot(r.x - ev["x"], r.y - ev["y"]) <= MERGE_DIST_FULLRES_PX
+                    or np.hypot(gx, gy) <= MERGE_BOX_GAP_FULLRES_PX):
                 hit = ev
                 break
         if hit is None:
-            hit = {"segment_id": r.segment_id, "rows": [], "t_first": r.t}
+            hit = {"segment_id": r.segment_id, "idx": [], "anchor_area": -1,
+                   "bx0": r.bbox_x0, "by0": r.bbox_y0, "bx1": r.bbox_x1, "by1": r.bbox_y1}
             events.append(hit)
             open_ev.append(hit)
-        hit["rows"].append(r.Index)
+        hit["idx"].append(r.Index)
         hit["t_last"] = r.t
-        if r.blob_area_px >= hit.get("peak_area", -1):
-            hit.update(peak_area=r.blob_area_px, x=r.x, y=r.y, peak_index=r.Index)
-        open_ev = [e for e in open_ev if (r.t - e["t_last"]).total_seconds() <= MERGE_GAP_S]
+        hit.update(bx0=min(hit["bx0"], r.bbox_x0), by0=min(hit["by0"], r.bbox_y0),
+                   bx1=max(hit["bx1"], r.bbox_x1), by1=max(hit["by1"], r.bbox_y1))
+        if r.blob_area_px >= hit["anchor_area"]:          # position of the largest area
+            hit.update(anchor_area=r.blob_area_px, x=r.x, y=r.y)
 
+    fr = sc.set_index("row")
     rows = []
     for i, ev in enumerate(events, start=1):
-        g = sc.loc[ev["rows"]]
-        p = sc.loc[ev["peak_index"]]
-        first, last = g.iloc[0], g.iloc[-1]
-        b_row = before[int(first["row"])][-1]          # last frame before the change
-        a_row = after[int(last["row"])][-1]            # last frame of the after window
+        bl.loc[ev["idx"], "event_id"] = i
+        g = bl.loc[ev["idx"]]
+        per_frame = g.groupby("row")["blob_area_px"].sum().sort_index()   # rows = time order
+        peak_row = int(per_frame.index[per_frame.to_numpy() == per_frame.max()][-1])
+        first_row, last_row = int(per_frame.index[0]), int(per_frame.index[-1])
+        p = g[g["row"] == peak_row]                    # the event's areas in its peak frame
+        w = p["blob_area_px"].to_numpy(dtype=float)
+        f_first, f_peak, f_last = fr.loc[first_row], fr.loc[peak_row], fr.loc[last_row]
+        b_row = before[first_row][-1]                  # last frame before the change
+        a_row = after[last_row][-1]                    # last frame of the after window
+        x, y = np.average(p["x"], weights=w), np.average(p["y"], weights=w)
+        area_m2 = p["blob_area_m2"].sum(min_count=1)
         rows.append({
             "event_id": i,
-            "t_start_utc": first["t_utc"],
-            "t_peak_utc": p["t_utc"],
-            "t_end_utc": last["t_utc"],
-            "duration_s": round((last["t"] - first["t"]).total_seconds(), 1),
-            "n_flagged_frames": len(g),
+            "t_start_utc": f_first["t_utc"],
+            "t_peak_utc": f_peak["t_utc"],
+            "t_end_utc": f_last["t_utc"],
+            "duration_s": round((f_last["t"] - f_first["t"]).total_seconds(), 1),
+            "n_flagged_frames": len(per_frame),
             "segment_id": int(ev["segment_id"]),
-            "peak_frame_id": p["frame_id"],
+            "peak_frame_id": f_peak["frame_id"],
             "before_frame_id": row_to_id[b_row],
             "after_frame_id": row_to_id[a_row],
-            "peak_area_px": int(p["blob_area_px"]),
-            "peak_changed_area_px": int(p["changed_area_px"]),
-            "peak_mean_abs_change": round(float(p["blob_mean_abs_change"]), 3),
-            "peak_mean_change": round(float(p["blob_mean_change"]), 3),
-            "x": round(float(p["x"])), "y": round(float(p["y"])),
+            "peak_area_px": int(w.sum()),
+            "peak_area_m2": round(float(area_m2), 1) if pd.notna(area_m2) else np.nan,
+            "peak_n_areas": len(p),
+            "peak_changed_area_px": int(f_peak["changed_area_px"]),
+            "peak_mean_abs_change": round(float(np.average(p["blob_mean_abs_change"], weights=w)), 3),
+            "peak_mean_change": round(float(np.average(p["blob_mean_change"], weights=w)), 3),
+            "x": round(float(x)), "y": round(float(y)),
+            "m_per_px": round(float(np.average(p["m_per_px"], weights=w)), 4)
+            if p["m_per_px"].notna().all() else np.nan,
             "bbox_x0": int(g["bbox_x0"].min()), "bbox_y0": int(g["bbox_y0"].min()),
             "bbox_x1": int(g["bbox_x1"].max()), "bbox_y1": int(g["bbox_y1"].max()),
-            "exposure_change_in_window": bool(g["exposure_change"].any()),
+            "exposure_change_in_window": bool(fr.loc[per_frame.index, "exposure_change"].any()),
         })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), bl
 
 
 # =================================================================================
@@ -433,7 +494,8 @@ def make_previews(events, m, idx, raw_dir, full_w, full_h, out_dir, workers):
         x0 = int(np.clip(cx - ww // 2, 0, max(0, full_w - ww)))
         y0 = int(np.clip(cy - wh // 2, 0, max(0, full_h - wh)))
         win = (x0, y0, min(full_w, x0 + ww), min(full_h, y0 + wh))
-        title = (f"Event {e.event_id}  peak {e.t_peak_utc}  area {e.peak_area_px:,} px  "
+        m2 = f" ({e.peak_area_m2:,.0f} m2)" if pd.notna(e.peak_area_m2) else ""
+        title = (f"Event {e.event_id}  peak {e.t_peak_utc}  area {e.peak_area_px:,} px{m2}  "
                  f"({e.before_frame_id} -> {e.after_frame_id})")
         jobs.append((e.event_id, title,
                      str(raw_dir / path_of[e.before_frame_id]), str(raw_dir / path_of[e.after_frame_id]),
@@ -452,30 +514,64 @@ def make_previews(events, m, idx, raw_dir, full_w, full_h, out_dir, workers):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--preprocess-dir", type=Path, default=PREPROCESS_DIR)
-    ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
-    ap.add_argument("--cache-dir", type=Path, default=CACHE_DIR)
+    deployment.add_config_arg(ap)
+    ap.add_argument("--preprocess-dir", type=Path, default=None,
+                    help="buildManifest/createMask outputs (default: from the config)")
+    ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--cache-dir", type=Path, default=None)
     ap.add_argument("--start", help="only analyse from this UTC time, e.g. 2026-07-29T12:00")
     ap.add_argument("--end", help="only analyse up to this UTC time")
-    ap.add_argument("--min-area", type=float, default=MIN_AREA_FULLRES_PX,
-                    help="changed area (full-res px) to flag a frame (default %(default)s)")
-    ap.add_argument("--k-sigma", type=float, default=K_SIGMA,
-                    help="change threshold in noise units (default %(default)s)")
+    ap.add_argument("--min-area", type=float, default=None,
+                    help="smallest changed area to flag, in full-res px "
+                         "(default: detection.min_area_px in the config, else 800)")
+    ap.add_argument("--min-area-m2", type=float, default=None,
+                    help="smallest changed area to flag, in m2 (needs the scale in the config; "
+                         "default: detection.min_area_m2)")
+    ap.add_argument("--k-sigma", type=float, default=None,
+                    help="change threshold in noise units (default: detection.k_sigma, else 5)")
     ap.add_argument("--no-previews", action="store_true")
     ap.add_argument("--rebuild-cache", action="store_true")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     args = ap.parse_args()
 
-    out_dir = args.out_dir
+    cfg = deployment.load(args.config)
+    P = deployment.paths(cfg)
+    prep_dir = args.preprocess_dir or P["preprocess"]
+    out_dir = args.out_dir or P["detect"]
+    cache_dir = args.cache_dir or P["cache"]
     out_dir.mkdir(parents=True, exist_ok=True)
+    det = cfg["detection"]
+    k_sigma = float(args.k_sigma if args.k_sigma is not None else det["k_sigma"])
+    if args.min_area is not None and args.min_area_m2 is not None:
+        sys.exit("ERROR: give --min-area or --min-area-m2, not both.")
+    if args.min_area_m2 is not None or (args.min_area is None and det["min_area_m2"] is not None):
+        area_col, unit = "blob_area_m2", "m2"
+        min_value = float(args.min_area_m2 if args.min_area_m2 is not None else det["min_area_m2"])
+    else:
+        area_col, unit = "blob_area_px", "px"
+        min_value = float(args.min_area if args.min_area is not None else det["min_area_px"])
+    mpp_fn = deployment.scale_function(cfg)
+    if unit == "m2" and mpp_fn is None:
+        sys.exit("ERROR: --min-area-m2 needs the image scale in the deployment config "
+                 "(scale.m_per_px or scale.distance_to_front_m).")
 
-    meta, mask, m = load_inputs(args.preprocess_dir)
+    meta, mask, m = load_inputs(prep_dir)
     raw_dir = Path(meta["raw_dir"])
     full_w, full_h = int(mask["image_width"]), int(mask["image_height"])
     geo = geometry(mask, full_w, full_h)
     print(f"Raw images: {raw_dir}")
     print(f"Analysis crop (1/{SCALE} scale): x {geo['x0']}-{geo['x1']}, y {geo['y0']}-{geo['y1']}; "
           f"alignment strip y {geo['align_y0']}-{geo['align_y1']}")
+    print(f"Scale: {deployment.scale_summary(cfg, full_w)}")
+    # Smallest area (1/4-scale px) pass 2 must keep so that no area above the threshold is
+    # missed; the exact threshold is applied when grouping.
+    if unit == "px":
+        min_blob = min_value / SCALE ** 2
+    else:
+        mpp_max = float(np.max(mpp_fn(np.linspace(geo["x0"] * SCALE, geo["x1"] * SCALE, 200))))
+        min_blob = min_value / mpp_max ** 2 / SCALE ** 2
+    min_blob = max(1.0, 0.999 * min_blob)
+    print(f"Flagging changed areas >= {min_value:g} {unit}")
 
     # All usable frames of the right size, in time order: these are the cache rows
     usable = m[m["usable"] & (m["width"] == full_w) & (m["height"] == full_h)].reset_index(drop=True)
@@ -499,7 +595,7 @@ def main():
     ref_path = raw_dir / ref_row["path"].iloc[0]
 
     # Pass 1
-    idx = run_pass1(frames, raw_dir, geo, ref_path, args.cache_dir, args.workers, args.rebuild_cache)
+    idx = run_pass1(frames, raw_dir, geo, ref_path, cache_dir, args.workers, args.rebuild_cache)
     st = idx.loc[frames["row"]]
     bad_align = int((~st["align_ok"]).sum())
     print(f"Alignment: median |shift| {np.nanmedian(np.hypot(st['dx'], st['dy'])) * SCALE:.1f} full-res px, "
@@ -507,25 +603,35 @@ def main():
     frames = frames[st["align_ok"].values]
 
     # Pass 2
-    scores, before, after = run_pass2(frames, geo, args.cache_dir, args.workers, args.k_sigma)
-    sc = scores.merge(frames[["row", "frame_id", "t_utc", "t", "segment_id", "exposure_change"]],
-                      on="row", how="left")
-    sc = to_fullres(sc, geo).sort_values("t").reset_index(drop=True)
+    scores, blobs, before, after = run_pass2(frames, geo, cache_dir, args.workers, k_sigma,
+                                             min_blob)
+    fcols = ["row", "frame_id", "t_utc", "t", "segment_id", "exposure_change"]
+    sc = scores.merge(frames[fcols], on="row", how="left")
+    sc = to_fullres(sc, geo, mpp_fn).sort_values("t").reset_index(drop=True)
+    bl = to_fullres(blobs.merge(frames[fcols], on="row", how="left"), geo, mpp_fn)
     row_to_id = dict(zip(usable["row"], usable["frame_id"]))
     sc = sc.merge(idx[["dx", "dy", "align_resp"]], left_on="row", right_index=True, how="left")
-    sc["flagged"] = sc["blob_area_px"] >= args.min_area
-    keep = ["frame_id", "t_utc", "segment_id", "flagged", "blob_area_px", "changed_area_px",
-            "blob_mean_abs_change", "blob_mean_change", "x", "y", "bbox_x0", "bbox_y0",
-            "bbox_x1", "bbox_y1", "noise", "threshold", "exposure_change", "dx", "dy", "align_resp"]
-    sc[keep].round(4).to_csv(out_dir / "frame_scores.csv", index=False)
 
     # Events
-    events = group_events(sc, before, after, args.min_area, row_to_id)
+    events, bl = group_events(bl, sc, before, after, area_col, min_value, row_to_id)
     events.to_csv(out_dir / "events.csv", index=False)
-    print(f"Flagged frames: {int(sc['flagged'].sum())}  ->  events: {len(events)}")
+    in_event = bl[bl["event_id"] > 0]
+    sc["n_areas_flagged"] = sc["row"].map(in_event.groupby("row").size()).fillna(0).astype(int)
+    sc["flagged"] = sc["n_areas_flagged"] > 0
+    keep = ["frame_id", "t_utc", "segment_id", "flagged", "n_areas_flagged", "blob_area_px",
+            "blob_area_m2", "changed_area_px", "blob_mean_abs_change", "blob_mean_change",
+            "x", "y", "bbox_x0", "bbox_y0", "bbox_x1", "bbox_y1", "noise", "threshold",
+            "exposure_change", "dx", "dy", "align_resp"]
+    sc[keep].round(4).to_csv(out_dir / "frame_scores.csv", index=False)
+    multi = int((in_event.groupby("row")["event_id"].nunique() > 1).sum())
+    print(f"Flagged areas: {len(in_event)} in {int(sc['flagged'].sum())} frames  ->  "
+          f"events: {len(events)}")
+    if multi:
+        print(f"  {multi} frames show changes at two or more separate places "
+              "(each counted as its own event)")
 
     # Events per observed hour
-    cov_p = args.preprocess_dir / "coverage_hourly.csv"
+    cov_p = prep_dir / "coverage_hourly.csv"
     if cov_p.exists() and len(events):
         cov = pd.read_csv(cov_p)
         hrs = pd.to_datetime(events["t_peak_utc"].str.rstrip("Z")).dt.strftime("%Y-%m-%dT%H:00Z")
@@ -545,11 +651,14 @@ def main():
 
     (out_dir / "detection_meta.json").write_text(json.dumps({
         "run": pd.Timestamp.now().isoformat(timespec="seconds"),
+        "site": cfg["site"], "config": cfg["config_path"],
         "start": args.start, "end": args.end, "n_frames": int(len(frames)),
         "scale": SCALE, "n_before": N_BEFORE, "n_after": N_AFTER, "max_window_s": MAX_WINDOW_S,
-        "mask_edge_px": MASK_EDGE_PX, "flat_sigma": FLAT_SIGMA, "k_sigma": args.k_sigma, "min_abs_change": MIN_ABS_CHANGE,
-        "min_area_fullres_px": args.min_area, "merge_gap_s": MERGE_GAP_S,
+        "mask_edge_px": MASK_EDGE_PX, "flat_sigma": FLAT_SIGMA, "k_sigma": k_sigma, "min_abs_change": MIN_ABS_CHANGE,
+        "min_area": min_value, "min_area_unit": unit,
+        "image_scale": deployment.scale_summary(cfg, full_w), "merge_gap_s": MERGE_GAP_S,
         "merge_dist_fullres_px": MERGE_DIST_FULLRES_PX,
+        "merge_box_gap_fullres_px": MERGE_BOX_GAP_FULLRES_PX,
         "mask_reference_frame": mask["reference_frame_id"], "n_events": int(len(events)),
     }, indent=2) + "\n")
 

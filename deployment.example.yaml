@@ -1,0 +1,53 @@
+# Settings for one camera deployment (one camera, one site, one field season).
+#
+# Copy this file to deployment.yaml in the deployment folder, next to raw-images/:
+#   <Site>-Camera/
+#     deployment.yaml
+#     raw-images/100CANON, 101CANON, ...
+#     detectCalving/            (this code)
+# or keep it anywhere and pass --config FILE to every script (or set
+# DETECTCALVING_CONFIG=FILE once per terminal). Relative paths are relative to
+# this file. Command-line options override these settings.
+
+site: Example                     # used in figure titles and metadata
+
+raw_dir: raw-images               # folder holding the camera's 1*CANON folders
+work_dir: processing              # all outputs go here (preprocess/, autoDetect/, ...);
+                                  # leave empty to write into detectCalving/<step>/output
+
+camera:
+  model: Canon EOS 600D           # checked against EXIF by buildManifest.py
+  focal_length_mm: 50             # checked against EXIF
+  pixel_pitch_um: 4.30            # sensor width / image width (600D, 650D and 700D:
+                                  # 22.3 mm / 5184 px)
+
+clock:
+  # Hours the camera clock was AHEAD of UTC. Required: buildManifest.py stops if
+  # it is empty. Establish it from an outside reference and write the evidence
+  # below (see "Camera clock and UTC" in readME.md).
+  utc_offset_h:
+  drift_s_per_day: 0              # positive = camera clock runs fast
+  drift_ref_camera_time:          # camera time when the clock was right, e.g.
+                                  # "2026-07-30 12:00:00"; empty = first image
+  evidence: |
+    How the offset was established (photos of a GPS/phone clock, phone setup
+    photos with their UTC offset, field notes ...).
+
+scale:
+  # Size of one pixel on the ice front, to report areas in m2. Give either
+  # m_per_px directly, or the distance from the camera to the front, from which
+  #   m_per_px = distance x pixel_pitch / focal_length.
+  # For a front seen at an angle, give the distance at several points along it as
+  # [image x in full-resolution px, distance in m]; it is interpolated in x.
+  # Both assume the face is roughly square-on to the camera: areas on a face seen
+  # obliquely are underestimated.
+  m_per_px:
+  distance_to_front_m:            # e.g. 2400, or [[0, 3100], [2600, 2400], [5184, 1900]]
+  notes: |
+    Where the distance comes from (GNSS camera position + front position from
+    satellite image, laser rangefinder, ...).
+
+detection:
+  min_area_px: 800                # smallest changed area flagged, full-resolution px
+  min_area_m2:                    # if set, used instead of min_area_px (needs the scale)
+  k_sigma: 5                      # change threshold in units of the frame's noise

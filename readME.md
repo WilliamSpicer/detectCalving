@@ -5,16 +5,43 @@ timelapse imagery (e.g. one image every 2–3 s).
 It was first built for Borebreen, Svalbard (8–14 Aug 2025, during a surge), with a Canon 700D
 on the northern side of the fjord taking an image every 3 s. It has since been developed for
 high-frequency imagery (an image every 2–3 s) from Wahlenbergbreen (29 Jul – 1 Aug 2026;
-Canon 700D, 85 mm prime lens) and Tunabreen (30 Jul – 2 Aug 2026; Canon 650D, 50 mm prime
-lens).
+Canon 700D, 85 mm prime lens) and Tunabreen (30 Jul – 2 Aug 2026; Canon 600D according
+to EXIF, EF 50 mm f/1.8 STM).
 
 ### Where the raw images go
 Keep the camera's original images in a folder named `raw-images` next to `detectCalving/`,
 in the folder structure the camera created (e.g. `raw-images/100CANON/`, `101CANON/`, …).
-Another location works too: pass it to `buildManifest.py` with `--raw-dir`.
+Another location works too: set `raw_dir` in the deployment config.
+
+### The deployment config (`deployment.yaml`)
+Everything specific to one deployment lives in one file, `deployment.yaml`, rather than in
+the scripts: site name, camera and lens, the camera clock's UTC offset (and the evidence for
+it), the image scale, detection thresholds, and where outputs go. Start from
+`deployment.example.yaml`, which explains every setting.
+```
+Tunabreen-Camera/
+  deployment.yaml        <- found automatically when it sits next to raw-images/
+  raw-images/100CANON, 101CANON, ...
+  processing/            <- outputs, if work_dir: processing
+  detectCalving/         <- this code
+```
+Every script takes `--config FILE` to use another file, so one copy of the code can process
+several deployments; `export DETECTCALVING_CONFIG=/path/to/deployment.yaml` does the same
+for a whole terminal session. Command-line options override the file.
+
+**Outputs.** With `work_dir` set, every step writes to `<work_dir>/<step>/`
+(`preprocess/`, `autoDetect/`, `autoDetect/cache/`, `manualReview/`, `postprocess/`), so
+the results stay with the images and not in the code folder. Without it, steps write to
+`detectCalving/<step>/output/` as before. Below, `preprocess/` etc. mean these folders.
+Without any config file the scripts use the old layout, but `buildManifest.py` then needs
+`--utc-offset`.
+
+`deployments/` keeps the settings of past deployments (Wahlenbergbreen 2026, with its
+clock evidence): copy one next to its `raw-images/` as `deployment.yaml`.
 
 ## Setup
-Requires Python 3.10+, plus `exiftool` and `ffmpeg` (e.g. `brew install exiftool ffmpeg`).
+Requires Python 3.10+, plus `exiftool` and `ffmpeg` (macOS: `brew install exiftool ffmpeg`;
+Debian/Ubuntu: `sudo apt install libimage-exiftool-perl ffmpeg python3-venv`).
 
 ```bash
 cd detectCalving
@@ -29,33 +56,37 @@ errors, run `dot_clean .` from `detectCalving/`.
 
 ## Workflow for a new deployment
 Four steps: build the manifest, draw the mask, detect events, review them; then, optionally,
-make videos (see *Videos* below). Each script finds
-its inputs relative to its own location, so it can be run from any folder; the commands below
-`cd` into each folder for clarity. Every script lists its options with `--help`.
+make videos (see *Videos* below). Each script finds its inputs through the deployment
+config, so it can be run from any folder; the commands below `cd` into each folder for
+clarity. Every script lists its options with `--help`.
 
 ### 1. Build the image manifest (`preprocess/buildManifest.py`)
 ```bash
 cd preprocess
-python buildManifest.py --raw-dir /path/to/raw-images --utc-offset 2
+python buildManifest.py
 ```
-- `--raw-dir`: folder containing the camera's `1*CANON` folders (default `../../raw-images`).
-- `--utc-offset`: hours the camera clock was ahead of UTC (see *Camera clock and UTC* below).
-- Optional: `--drift` (clock drift, s/day), `--full-decode` (fully decode every image as
+- The raw image folder and the clock settings come from the deployment config
+  (`raw_dir`, `clock.utc_offset_h`, `clock.drift_s_per_day`). **The script stops if
+  `clock.utc_offset_h` is not set**: establish it first (see *Camera clock and UTC* below).
+  `--raw-dir`, `--utc-offset` and `--drift` override the config.
+- The camera model and focal length in EXIF are checked against `camera` in the config,
+  with a warning if they differ.
+- Optional: `--full-decode` (fully decode every image as
   well; slower, more thorough), `--refresh-exif` (re-read capture times instead of using
   the cached `exif_raw.csv`), `--no-plot` (skip the figure), `--workers` (parallel processes).
 
 This reads every image's capture time and exposure settings, converts times to UTC, checks
 every file is a complete JPEG, and flags gaps, dropped frames, exposure changes and
-blown-out frames. **Read `output/manifest_report.txt` and look at `output/coverage.png`
+blown-out frames. **Read `preprocess/manifest_report.txt` and look at `preprocess/coverage.png`
 before going further**: they show how much of the deployment was actually recorded.
 
-| Output (`preprocess/output/`) | What it is |
+| Output (`preprocess/`) | What it is |
 |---|---|
 | `manifest.csv` | One row per raw image, keyed by `frame_id` (e.g. `101CANON/IMG_3815`): UTC time, interval, segment, flags, and `usable` |
 | `manifest_report.txt` | Summary: time range, gaps, damaged files, exposure changes |
 | `manifest_gaps.csv`, `manifest_segments.csv` | Each gap (with cause) and each continuous recording segment |
 | `coverage.png` / `.pdf`, `coverage_hourly.csv` | Coverage figure, and hours actually observed per clock hour (made by `plotCoverage.py`; redraw on its own with `python plotCoverage.py`) |
-| `manifest_meta.json` | Settings used (raw folder, UTC offset); read by the later steps |
+| `manifest_meta.json` | Settings used (raw folder, UTC offset, camera, config file); read by the later steps |
 | `exif_raw.csv` | Cached capture times and exposure settings, so re-runs skip exiftool |
 
 #### Camera clock and UTC
@@ -66,12 +97,27 @@ setting is not reliable. Establish the offset from an outside reference:
 - field notes of when the camera started;
 - if needed, the sun: under midnight sun, shadow directions show local solar time.
 
+Write the offset, and the evidence for it, in the `clock` section of the deployment config.
 For Wahlenbergbreen 2026 the camera clock was on Svalbard summer time (UTC+2), established from
-phone setup photos and field notes. The evidence is recorded in `buildManifest.py`. Use
-`--drift` (s/day) if a second reference shows the clock drifted.
+phone setup photos and field notes (recorded in `deployments/wahlenbergbreen-2026.yaml`). Set
+`clock.drift_s_per_day` if a second reference shows the clock drifted; drift is zero at
+`clock.drift_ref_camera_time` (default: the first image).
 
 **Check the offset separately for every camera and deployment.** The Tunabreen camera
-(Canon 650D) has not been checked yet; do not assume it matches Wahlenbergbreen.
+(Canon 600D) has not been checked yet; do not assume it matches Wahlenbergbreen.
+
+#### Image scale (areas in m²)
+Detected areas are measured in image pixels. A pixel covers more ice the further away the
+front is and the shorter the lens, so pixel thresholds do not carry over between
+deployments: with the 50 mm lens at Tunabreen, 800 px is about 2.9× the area of ice that
+800 px is with the 85 mm lens at Wahlenbergbreen, at the same distance. Set the scale in the
+`scale` section of the config: either `m_per_px`, or `distance_to_front_m`, from which
+m per px = distance × `camera.pixel_pitch_um` / `camera.focal_length_mm` (0.17 m at 2 km with a
+50 mm lens on these cameras). For a front seen at an angle, give the distance at several
+points along it, as `[[x_px, metres], ...]`; it is interpolated across the image. Areas
+then also appear in m² (`peak_area_m2` in `events.csv`), and `detection.min_area_m2` (or
+`--min-area-m2`) sets the threshold in m², which is comparable between sites. The
+conversion assumes the face is roughly square-on to the camera.
 
 ### 2. Draw the glacier-front mask (`preprocess/createMask.py`)
 ```bash
@@ -81,9 +127,9 @@ python createMask.py --frame 101CANON/IMG_0500    # or choose the frame
 Click around the calving face; `U` undoes a point, `+`/`-` zoom, `W/A/S/D` pan, `R` resets,
 `Enter` or `Q` saves, `Esc` quits without saving.
 Keep the lower edge on the waterline: water in the mask lets drifting ice trigger false
-detections. Check `output/glacierMask_preview.jpg`.
+detections. Check `preprocess/glacierMask_preview.jpg`.
 
-The mask is saved as a polygon in full-resolution pixels (`output/glacierMask.json`).
+The mask is saved as a polygon in full-resolution pixels (`preprocess/glacierMask.json`).
 An old 1920×1080 mask PNG can be converted instead of redrawn:
 `python createMask.py --from-legacy output/glacierMask.png --frame <frame it was drawn on>`.
 
@@ -100,16 +146,21 @@ python detectCalvingEvents.py
 - **Pass 2** compares, for every frame, the median of the 3 frames before with the median of
   the 3 frames from that point on. It never compares across a gap. Brightness is normalised
   so exposure steps and cloud shadows cancel. Changes that persist (ice lost, a new face)
-  are kept; one-frame noise (birds, waves) is not.
-- Flagged frames close in time and position are grouped into **events**, and a preview
-  image is written for each. With the cache in place, a whole run takes about 2 minutes.
+  are kept; one-frame noise (birds, waves) is not. Every changed area above the size
+  threshold is kept, not only the largest one in each frame, so two calving events at
+  different places at the same time are both recorded.
+- Changed areas close in time are grouped into **events** when they are near the centre
+  of the event's largest area (400 px) or near the event's outline so far (100 px). The
+  outline keeps a large collapse, its falling debris and its spreading spray together as
+  one event, while changes elsewhere on the front stay separate. A preview image is
+  written for each event. With the cache in place, a whole run takes about 2 minutes.
 
-| Output (`autoDetect/output/`) | What it is |
+| Output (`autoDetect/`) | What it is |
 |---|---|
-| `events.csv` | One row per event: UTC start/peak/end, before/after frames, changed area and position (full-resolution pixels) |
+| `events.csv` | One row per event: UTC start/peak/end, before/after frames, changed area (full-resolution pixels, and m² if the scale is set; summed over the event's separate areas in its peak frame, `peak_n_areas`) and position |
 | `event_previews/event_NNNN.jpg` | Before / after / difference image of each event, cropped from the full-resolution files |
 | `events_hourly.csv` | Events per clock hour, hours observed, and **events per observed hour** |
-| `frame_scores.csv` | Score of every frame, for tuning |
+| `frame_scores.csv` | Score (largest changed area) of every frame and how many areas were flagged, for tuning |
 | `detection_meta.json` | Settings used for the run |
 
 Try it on a short period first:
@@ -117,12 +168,15 @@ Try it on a short period first:
 
 Other options: `--no-previews` (skip the preview images), `--rebuild-cache` (re-read all
 images), `--workers` (parallel processes), `--out-dir` and `--cache-dir` (e.g. to keep the
-cache on a faster disk).
+cache on a faster disk). The thresholds below default to the `detection` section of the
+deployment config.
 
 **Tuning.** Look through the previews, then re-run; only pass 2 is repeated, so this takes
 about 2 minutes.
-- `--min-area` (default 800 full-resolution px) is the main control. Lower it to catch
-  smaller ice falls (more false positives); raise it to keep only larger events. On
+- `--min-area` (default 800 full-resolution px), or `--min-area-m2` once the scale is set,
+  is the main control. Lower it to catch
+  smaller ice falls (more false positives); raise it to keep only larger events. The pixel
+  values below are for Wahlenbergbreen's 85 mm lens (see *Image scale*). On
   Wahlenberg (178 events at the default), events above ~1,500 px were consistently real
   calving. Smaller ones mix real ice falls with two kinds of false positive:
   - brash ice drifting at the waterline;
@@ -133,7 +187,7 @@ about 2 minutes.
 - Other settings (mask edge shrink, merge distances, window sizes) are constants at the top
   of the script.
 
-Delete `autoDetect/cache/` (about 20 GB for 54,000 images) when you have finished with a
+Delete the `autoDetect/cache/` folder (about 20 GB for 54,000 images) when you have finished with a
 deployment. The cache is rebuilt automatically if the manifest or mask changes.
 
 ### 4. Review and classify events (`manualReview/manualReviewCalving.py`)
@@ -141,7 +195,8 @@ deployment. The cache is rebuilt automatically if the manifest or mask changes.
 cd ../manualReview
 python manualReviewCalving.py                     # all events, in time order
 python manualReviewCalving.py --order size        # largest first
-python manualReviewCalving.py --min-area 1500     # only events at least this big
+python manualReviewCalving.py --min-area 1500     # only events at least this big (px)
+python manualReviewCalving.py --min-area-m2 50    # ... or in m² (needs the scale)
 ```
 Each event shows the frames from just before to just after it, looping, from the
 full-resolution images. Next to them are the before → after difference and a strip of the
@@ -159,7 +214,7 @@ whole front marking where the event is. Frames for the next events load in the b
 | `q` | save and quit |
 
 A label saves immediately and moves to the next unreviewed event, so you can quit at any
-time and resume later. Results go to `manualReview/output/events_reviewed.csv`: every
+time and resume later. Results go to `manualReview/events_reviewed.csv`: every
 `events.csv` column plus `calving_style`, `refined_x`/`refined_y` (full-resolution
 pixels), `review_method` (`manual`, or which event a cluster rejection came from) and
 `reviewed_at`. Labels are matched to events by peak frame and position, so re-running
@@ -173,7 +228,7 @@ excluded from git.
 Both scripts read the raw images directly, label every frame with its UTC time from
 `manifest.csv`, and use the detection alignment (if it has been run) to steady the camera.
 Frames are piped straight into ffmpeg, so no temporary image files are written. Outputs
-go to `postprocess/output/`. Code shared by both scripts is in `postprocess/videoTools.py`
+go to `postprocess/`. Code shared by both scripts is in `postprocess/videoTools.py`
 (not run directly).
 
 Options common to both: `--no-align` (don't steady the camera), `--out` (output file),

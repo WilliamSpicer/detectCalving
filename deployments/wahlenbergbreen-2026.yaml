@@ -1,0 +1,40 @@
+# Wahlenbergbreen, 29 Jul - 1 Aug 2026. Copy to Wahlenbergbreen-Camera/deployment.yaml
+# (next to raw-images/). See deployment.example.yaml for what each setting means.
+
+site: Wahlenbergbreen
+
+raw_dir: raw-images
+work_dir:                         # empty: outputs in detectCalving/<step>/output, as
+                                  # for the original run
+
+camera:
+  model: Canon EOS 700D
+  focal_length_mm: 85
+  pixel_pitch_um: 4.30
+
+clock:
+  utc_offset_h: 2
+  drift_s_per_day: 0
+  drift_ref_camera_time: "2026-07-29 13:50:41"    # first timelapse image (IMG_8313)
+  evidence: |
+    Checked 2026-11-29. The camera clock was set by hand to Svalbard summer time
+    (CEST, UTC+2). Ignore the Canon EXIF zone tags (TimeZone +00:00, City London,
+    DST Off): only the clock was changed, not the zone setting.
+      - Camera: test shots 13:32-13:49, 3 s timelapse starts 13:50:41 (IMG_8313).
+      - Phone setup photos are tagged GMT+02:00: 14:01, and 14:34 when leaving
+        with the camera already running.
+      - Field note: camera "operational at 13:10".
+      - With UTC+1 the timelapse would start at 14:50 local, after we left. Only
+        UTC+2 fits all three sources.
+    (The old createTimestamps.py subtracted 1 h, which was wrong.)
+
+scale:
+  m_per_px:
+  distance_to_front_m:            # not yet measured
+  notes: ""
+
+detection:
+  min_area_px: 800                # 178 events; events above ~1,500 px were consistently
+                                  # real calving
+  min_area_m2:
+  k_sigma: 5
