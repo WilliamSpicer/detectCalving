@@ -15,27 +15,48 @@ Keys (one key per event: labelling saves and moves on)
     CLUSTER_DIST_PX) up to CLUSTER_WINDOW_MIN later - use for repeating shadow edges
   u unsure (come back later)
   click         set a refined location (saved with the next label)
-  c             clear the refined location
+  f             set the displayed frame as the frame of the event (saved with the
+                next label; pause and step to it first)
+  c             clear the refined location and frame
   n / space     next event (no label)     b  previous event
   j             jump to the next unreviewed event
   + / -         zoom out / in             p  pause or play the animation
+  [ / ]         (paused) step one frame back / forward
   q / Esc       save and quit
 
+Several calving events in one detected window (e.g. a sheet collapse, then a
+subaqueous event 3 s later): label the main one as usual, and add each other one as
+an extra event: pause, step to the frame where it happens, click where it is, then
+press a followed by its style (1-5). Extras are saved in events_reviewed_extra.csv
+(style, frame, UTC time, position), linked to the detected event; they follow it when
+detection is re-run. d deletes the last extra added to the displayed event.
+
 Labels are saved to events_reviewed.csv (in work_dir/manualReview, or ./output)
-after every key that changes one,
-so you can quit at any time and resume later. Labels are matched to events by
-peak frame and position, so re-running detection with new settings keeps them.
+after every key that changes one, so you can quit at any time and resume later.
+
+Labels survive re-running detection (longer period, new settings):
+  - each session starts by copying events_reviewed.csv (and the unmatched file) to
+    backups/, with the date and time in the name (the 30 most recent are kept);
+  - labels are matched to the new events by peak frame and position; labels that do
+    not match exactly go to the new event that overlaps them in time (MATCH_TIME_PAD_S)
+    and lies near them (MATCH_DIST_PX, or overlapping boxes). These are marked
+    "carried over from <old event>" in review_method: check them with --recheck;
+  - labels whose event is no longer detected are kept in
+    events_reviewed_unmatched.csv (added to, never overwritten) and tried again in
+    every later session, so they come back if a later run detects the event again.
 
 Usage
   python manualReviewCalving.py                     # all events, in time order
   python manualReviewCalving.py --order size        # largest first
   python manualReviewCalving.py --min-area 1500     # only events at least this big (px)
   python manualReviewCalving.py --min-area-m2 50    # ... or in m2 (needs the image scale)
+  python manualReviewCalving.py --recheck           # only labels carried over approximately
   Add --config FILE to choose the deployment (see deployment.py).
 """
 
 import argparse
 import json
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -68,8 +89,22 @@ STYLES = {"1": "waterline", "2": "ice_fall", "3": "sheet_collapse",
 CLUSTER_DIST_PX = 250          # full-res px, for X
 CLUSTER_WINDOW_MIN = 30        # minutes after the current event, for X
 
+LABEL_COLS = ["calving_style", "refined_x", "refined_y", "review_method", "reviewed_at",
+              "labelled_as",       # labelled_as: event_key of the event the label was given to
+              "refined_frame_id", "refined_t_utc"]   # frame of the event, if set with f
+MATCH_TIME_PAD_S = 6.0         # carrying labels over to re-detected events: event times may
+MATCH_DIST_PX = 150            # differ by this much, and positions (full-res px) by this much
+                               # unless the boxes overlap
+BACKUP_KEEP = 30               # dated backups kept in backups/ (most recent)
+UNMATCHED_NAME = "events_reviewed_unmatched.csv"
+CARRIED = "carried over from"
+EXTRA_NAME = "events_reviewed_extra.csv"
+EXTRA_COLS = ["extra_id", "parent_labelled_as", "parent_event_id", "calving_style",
+              "frame_id", "t_utc", "x", "y", "reviewed_at"]
+EXTRA_STYLES = {k: v for k, v in STYLES.items() if k in "12345"}
+
 CONTEXT_FRAMES = 2             # extra frames shown before and after the event
-MAX_SEQ_FRAMES = 14            # longer events are subsampled to this many frames
+MAX_SEQ_FRAMES = 30            # longer events are subsampled to this many frames
 FRAME_MS = 250                 # animation speed
 HOLD_LAST_MS = 900             # pause on the last frame before looping
 PANEL_W, PANEL_H = 690, 460    # each of the two main panels (window fits a 1440x900 screen)
@@ -81,6 +116,7 @@ WIN = "Calving review"
 
 C_TEXT, C_DIM, C_BG = (30, 30, 30), (110, 110, 110), (245, 245, 245)
 C_BOX, C_CLICK, C_MARK = (0, 220, 255), (255, 255, 0), (0, 0, 255)
+C_EXTRA = (255, 80, 255)
 
 
 # =================================================================================
@@ -91,7 +127,122 @@ def event_key(df):
         df["y"].round().astype(int).astype(str)
 
 
-def load_data(order, min_area, min_area_m2=None):
+def _times(df, col):
+    return pd.to_datetime(df[col].astype(str).str.rstrip("Z"), errors="coerce")
+
+
+def carry_over(ev, old):
+    """Copy labels from `old` (labelled rows of earlier event tables) to the events in
+    `ev`. First exact matches (same event_key as now, or as when labelled), then
+    approximate ones: an unmatched label
+    goes to an unlabelled event that overlaps it in time (+/- MATCH_TIME_PAD_S) and is
+    within MATCH_DIST_PX or overlaps its box, closest pairs first, one to one.
+    Returns (ev, unmatched old rows, n_exact, n_approx)."""
+    ev, old = ev.copy(), old.copy().reset_index(drop=True)
+    for c in LABEL_COLS:
+        if c not in old:
+            old[c] = np.nan if c.startswith("refined") else ""
+    old["labelled_as"] = old["labelled_as"].fillna("").astype(str)
+    old.loc[old["labelled_as"] == "", "labelled_as"] = old["event_key"]
+    pos = {k: j for j, k in enumerate(ev["event_key"])}
+    used_new, used_old = set(), set()
+
+    def assign(i, j, note=None):
+        for c in LABEL_COLS:
+            v = old.at[i, c]
+            if c == "review_method":
+                v = str(v or "manual").split(f"; {CARRIED}")[0]    # drop earlier notes
+                if note:
+                    v = f"{v}; {note}"
+            ev.iat[j, ev.columns.get_loc(c)] = v
+        used_new.add(j)
+        used_old.add(i)
+
+    # exact: the event the label was given to is detected again ...
+    for i, k in enumerate(old["labelled_as"]):
+        j = pos.get(k)
+        if j is not None and j not in used_new:
+            assign(i, j)
+    # ... or the event the label was last attached to
+    for i, k in enumerate(old["event_key"]):
+        j = pos.get(k)
+        if i not in used_old and j is not None and j not in used_new:
+            assign(i, j, None if k == old.at[i, "labelled_as"]
+                   else f"{CARRIED} {old.at[i, 'labelled_as']}")
+    n_exact = len(used_old)
+
+    rest = [i for i in range(len(old)) if i not in used_old]
+    if rest and len(ev):
+        es, ee, ep = _times(ev, "t_start_utc"), _times(ev, "t_end_utc"), _times(ev, "t_peak_utc")
+        os_, oe, op = _times(old, "t_start_utc"), _times(old, "t_end_utc"), _times(old, "t_peak_utc")
+        pad = pd.Timedelta(seconds=MATCH_TIME_PAD_S)
+        cands = []
+        for i in rest:
+            o = old.loc[i]
+            if pd.isna(os_[i]) or pd.isna(oe[i]):
+                continue
+            in_time = ((es - pad <= oe[i]) & (ee + pad >= os_[i])).to_numpy()
+            dist = np.hypot(ev["x"] - o["x"], ev["y"] - o["y"]).to_numpy()
+            boxes = ((ev["bbox_x0"] <= o["bbox_x1"]) & (ev["bbox_x1"] >= o["bbox_x0"])
+                     & (ev["bbox_y0"] <= o["bbox_y1"]) & (ev["bbox_y1"] >= o["bbox_y0"])).to_numpy()
+            for j in np.flatnonzero(in_time & ((dist <= MATCH_DIST_PX) | boxes)):
+                if j not in used_new:
+                    dt = abs((ep.iloc[j] - op[i]).total_seconds())
+                    cands.append((dt / 3.0 + dist[j] / 50.0, i, j))
+        for _, i, j in sorted(cands):
+            if i not in used_old and j not in used_new:
+                assign(i, j, f"{CARRIED} {old.at[i, 'labelled_as']}")
+    unmatched = old.loc[[i for i in range(len(old)) if i not in used_old]]
+    return ev, unmatched, n_exact, len(used_old) - n_exact
+
+
+def backup_labels():
+    """Copy events_reviewed.csv, the unmatched and the extra-events file to backups/, dated."""
+    stamp = pd.Timestamp.now().strftime("%Y%m%d-%H%M%S")
+    bdir = OUT_DIR / "backups"
+    for f in (OUT_CSV, OUT_DIR / UNMATCHED_NAME, OUT_DIR / EXTRA_NAME):
+        if f.exists():
+            bdir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, bdir / f"{f.stem}_{stamp}.csv")
+            for old in sorted(bdir.glob(f"{f.stem}_2*.csv"))[:-BACKUP_KEEP]:
+                old.unlink()
+
+
+def load_extras():
+    p = OUT_DIR / EXTRA_NAME
+    if not p.exists():
+        return pd.DataFrame(columns=EXTRA_COLS)
+    df = pd.read_csv(p, dtype={"parent_labelled_as": str, "calving_style": str,
+                               "frame_id": str, "t_utc": str, "reviewed_at": str})
+    return df.reindex(columns=EXTRA_COLS)
+
+
+def save_extras(df):
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    p = OUT_DIR / EXTRA_NAME
+    tmp = p.with_suffix(".tmp")
+    df[EXTRA_COLS].to_csv(tmp, index=False)
+    tmp.replace(p)
+
+
+def parent_key(ev, row):
+    """Key that links extra events to a detected event: the event the label was given to
+    (stays the same when labels are carried over to a re-detected event)."""
+    k = ev.at[row, "labelled_as"]
+    return k if isinstance(k, str) and k else ev.at[row, "event_key"]
+
+
+def read_labels(path):
+    df = pd.read_csv(path, dtype={"calving_style": str, "review_method": str, "reviewed_at": str,
+                                  "labelled_as": str, "refined_frame_id": str,
+                                  "refined_t_utc": str})
+    df = df.fillna({"calving_style": "", "review_method": "", "reviewed_at": ""})
+    if "event_key" not in df and len(df):
+        df["event_key"] = event_key(df)
+    return df[df["calving_style"] != ""] if len(df) else df
+
+
+def load_data(order, min_area, min_area_m2=None, recheck=False):
     for p, step in [(EVENTS_CSV, "autoDetect/detectCalvingEvents.py"),
                     (PREP_DIR / "manifest_meta.json", "preprocess/buildManifest.py")]:
         if not p.exists():
@@ -100,24 +251,45 @@ def load_data(order, min_area, min_area_m2=None):
     ev = pd.read_csv(EVENTS_CSV)
     ev["event_key"] = event_key(ev)
     for col, default in [("calving_style", ""), ("refined_x", np.nan), ("refined_y", np.nan),
-                         ("review_method", ""), ("reviewed_at", "")]:
+                         ("review_method", ""), ("reviewed_at", ""), ("labelled_as", ""),
+                         ("refined_frame_id", ""), ("refined_t_utc", "")]:
         ev[col] = default
 
-    if OUT_CSV.exists():   # resume: carry labels over by event_key
-        old = pd.read_csv(OUT_CSV, dtype={"calving_style": str, "review_method": str,
-                                          "reviewed_at": str}).fillna(
-            {"calving_style": "", "review_method": "", "reviewed_at": ""})
-        lab = old[old["calving_style"] != ""].set_index("event_key")
-        hit = ev["event_key"].isin(lab.index)
-        for col in ["calving_style", "refined_x", "refined_y", "review_method", "reviewed_at"]:
-            ev.loc[hit, col] = ev.loc[hit, "event_key"].map(lab[col]).values
-        lost = len(lab) - int(hit.sum())
-        print(f"Resumed {int(hit.sum())} labels from {OUT_CSV.name}"
-              + (f"; {lost} labelled events no longer detected (kept in "
-                 f"events_reviewed_unmatched.csv)" if lost else ""))
-        if lost:
-            lab[~lab.index.isin(ev["event_key"])].reset_index().to_csv(
-                OUT_DIR / "events_reviewed_unmatched.csv", index=False)
+    unm_p = OUT_DIR / UNMATCHED_NAME
+    if OUT_CSV.exists() or unm_p.exists():      # resume: carry the labels over
+        backup_labels()
+        parts = [read_labels(f) for f in (unm_p, OUT_CSV) if f.exists()]
+        old = pd.concat([p for p in parts if len(p)], ignore_index=True) if any(
+            len(p) for p in parts) else pd.DataFrame(columns=["event_key"] + LABEL_COLS)
+        old = old.drop_duplicates("event_key", keep="last")   # events_reviewed.csv wins
+        ev, unmatched, n_exact, n_approx = carry_over(ev, old)
+        now = pd.Timestamp.now().isoformat(timespec="seconds")
+        unmatched = unmatched.copy()
+        if "unmatched_since" not in unmatched:
+            unmatched["unmatched_since"] = ""
+        unmatched["unmatched_since"] = unmatched["unmatched_since"].fillna("").replace("", now)
+        save(ev)                                # events_reviewed.csv now matches events.csv
+        if len(unmatched) or unm_p.exists():
+            tmp = unm_p.with_suffix(".tmp")
+            unmatched.to_csv(tmp, index=False)
+            tmp.replace(unm_p)
+        print(f"Labels: {n_exact} matched exactly"
+              + (f", {n_approx} carried over to a slightly different event (check them with "
+                 "--recheck)" if n_approx else "")
+              + (f", {len(unmatched)} not matched (kept in {UNMATCHED_NAME}; they come "
+                 "back if a later detection run finds their events)" if len(unmatched) else "")
+              + f". Backup in {OUT_DIR / 'backups'}")
+
+    extras = load_extras()
+    if len(extras):                     # link the extra events to this run's events
+        keys = {parent_key(ev, r): r for r in ev.index}
+        linked = extras["parent_labelled_as"].isin(keys)
+        extras.loc[linked, "parent_event_id"] = [int(ev.at[keys[k], "event_id"])
+                                                 for k in extras.loc[linked, "parent_labelled_as"]]
+        save_extras(extras)
+        print(f"Extra events: {int(linked.sum())} linked to detected events"
+              + (f", {int((~linked).sum())} whose event is not in this run (kept in "
+                 f"{EXTRA_NAME})" if (~linked).any() else ""))
 
     ev["t"] = pd.to_datetime(ev["t_peak_utc"].str.rstrip("Z"))
     if order == "size":
@@ -132,6 +304,9 @@ def load_data(order, min_area, min_area_m2=None):
         view = ev.index[ev["peak_area_m2"] >= min_area_m2].tolist()
     else:
         view = ev.index[ev["peak_area_px"] >= min_area].tolist()
+    if recheck:
+        carried = ev["review_method"].fillna("").str.contains(CARRIED, regex=False)
+        view = [i for i in view if carried[i]]
 
     m = pd.read_csv(PREP_DIR / "manifest.csv", usecols=["frame_id", "path", "t_utc", "usable",
                                                         "segment_id", "width", "height"])
@@ -141,7 +316,7 @@ def load_data(order, min_area, min_area_m2=None):
         s = pd.read_csv(SCORES_CSV, usecols=["frame_id", "dx", "dy"])
         shifts = {f: (dx, dy) for f, dx, dy in zip(s["frame_id"], s["dx"], s["dy"])}
     mask = json.loads((PREP_DIR / "glacierMask.json").read_text())
-    return ev, view, m, shifts, Path(meta["raw_dir"]), mask
+    return ev, view, m, shifts, Path(meta["raw_dir"]), mask, extras
 
 
 def save(ev):
@@ -226,12 +401,18 @@ class FrameLoader:
 # Reviewer
 # =================================================================================
 class Reviewer:
-    def __init__(self, ev, view, loader, mask):
+    def __init__(self, ev, view, loader, mask, extras=None):
         self.ev, self.view, self.loader = ev, view, loader
+        self.extras = extras if extras is not None else pd.DataFrame(columns=EXTRA_COLS)
+        self.t_of = dict(zip(loader.m["frame_id"], loader.m["t_utc"]))
         self.i = self._first_unreviewed()
         self.zoom = 0
         self.click = None              # refined location (full-res), pending
+        self.pick_frame = None         # frame of the event (f), pending
         self.paused = False
+        self.k = 0                     # displayed frame when paused
+        self.shown = (None, [])        # (index, frame ids) of the last rendered frame
+        self.adding = False            # a pressed: waiting for the extra event's style
         self.t0 = time.time()
         self.message = ""
         self.layout = None
@@ -259,6 +440,11 @@ class Reviewer:
 
     def current(self):
         return self.ev.loc[self.view[self.i]]
+
+    def current_extras(self):
+        if not len(self.extras):
+            return self.extras
+        return self.extras[self.extras["parent_labelled_as"] == parent_key(self.ev, self.view[self.i])]
 
     def counts(self):
         s = self.ev.loc[self.view, "calving_style"]
@@ -289,7 +475,7 @@ class Reviewer:
         if n == 0:
             k = 0
         elif self.paused:
-            k = n - 1
+            k = int(np.clip(self.k, 0, n - 1))
         else:
             k = min(n - 1, int(((now - self.t0) * 1000) % cycle // FRAME_MS))
         left = np.full((ph, pw, 3), 60, np.uint8)
@@ -301,6 +487,18 @@ class Reviewer:
             label += "  BEFORE"
         if n and ids[k] == e.after_frame_id:
             label += "  AFTER"
+        self.shown = (k if n else None, ids)
+        exs = self.current_extras()
+        main_frame = self.pick_frame or (e.refined_frame_id if isinstance(e.refined_frame_id, str)
+                                         and e.refined_frame_id else None)
+        if n and ids[k] == main_frame:
+            label += "  [MAIN EVENT FRAME]"
+        if n and len(exs):
+            here = exs[exs["frame_id"] == ids[k]]["calving_style"].tolist()
+            if here:
+                label += "  [EXTRA: " + ", ".join(here) + "]"
+        if self.paused:
+            label += "  (paused: [ ] step)"
 
         # right: difference (before -> after)
         right = np.full((ph, pw, 3), 30, np.uint8)
@@ -324,6 +522,11 @@ class Reviewer:
             pt = self.click or ((e.refined_x, e.refined_y) if not np.isnan(e.refined_x) else None)
             if pt is not None:
                 cv2.drawMarker(p, to_panel(*pt), C_CLICK, cv2.MARKER_CROSS, 22, 2)
+            for x_, y_, st in zip(exs["x"], exs["y"], exs["calving_style"]):
+                if pd.notna(x_) and pd.notna(y_):
+                    cv2.drawMarker(p, to_panel(x_, y_), C_EXTRA, cv2.MARKER_DIAMOND, 18, 2)
+                    cv2.putText(p, str(st), (to_panel(x_, y_)[0] + 12, to_panel(x_, y_)[1] - 8),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, C_EXTRA, 1, cv2.LINE_AA)
         cv2.putText(left, label, (8, ph - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.putText(right, "difference x3 (before -> after)", (8, ph - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
@@ -334,7 +537,7 @@ class Reviewer:
         if ov.shape[1] > width:
             ov = cv2.resize(ov, (width, int(ov.shape[0] * width / ov.shape[1])))
         ov = ov.copy()
-        head_h, foot_h = 56, 44
+        head_h, foot_h = 76, 62
         H = head_h + PANEL_H + 8 + ov.shape[0] + foot_h
         canvas = np.full((H, width, 3), C_BG, np.uint8)
         canvas[head_h:head_h + ph, 0:pw] = left
@@ -362,12 +565,21 @@ class Reviewer:
                     + (f"      {self.message}" if self.message else ""),
                     (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                     (0, 120, 0) if e.calving_style else C_DIM, 1, cv2.LINE_AA)
+        if len(exs) or main_frame:
+            parts = ([f"main event frame {main_frame}"] if main_frame else []) + \
+                [f"{st} @ {fid} ({str(t)[11:19]})" for st, fid, t in
+                 zip(exs["calving_style"], exs["frame_id"], exs["t_utc"])]
+            cv2.putText(canvas, ("Extra events: " if len(exs) else "") + "   ".join(parts), (10, 68),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 0, 150), 1, cv2.LINE_AA)
         help1 = "1 waterline  2 ice fall  3 sheet collapse  4 stack topple  5 subaqueous  " \
                 "x false pos.  X false pos. + repeats here  u unsure"
-        help2 = "click: set location  c: clear  n/space: next  b: back  j: next unreviewed  " \
-                "+/-: zoom  p: pause  q: save & quit"
-        cv2.putText(canvas, help1, (10, H - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.5, C_DIM, 1, cv2.LINE_AA)
-        cv2.putText(canvas, help2, (10, H - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, C_DIM, 1, cv2.LINE_AA)
+        help2 = "click: set location  f: set event frame  c: clear  n/space: next  b: back  " \
+                "j: next unreviewed  +/-: zoom  q: save & quit"
+        help3 = "p: pause  [ ]: step frames  a + 1-5: add an extra calving event at this frame " \
+                "(and click)  d: delete last extra"
+        for k_, h_ in enumerate((help1, help2, help3)):
+            cv2.putText(canvas, h_, (10, H - 44 + 18 * k_), cv2.FONT_HERSHEY_SIMPLEX, 0.5, C_DIM, 1,
+                        cv2.LINE_AA)
         self.layout = (head_h, pw, ph, s, x0, y0)
         return canvas
 
@@ -382,25 +594,66 @@ class Reviewer:
                 self.message = f"location set ({self.click[0]:.0f}, {self.click[1]:.0f})"
 
     def _label(self, row, style, method):
+        old_parent = parent_key(self.ev, row)
         self.ev.at[row, "calving_style"] = style
         self.ev.at[row, "review_method"] = method
         self.ev.at[row, "reviewed_at"] = pd.Timestamp.now().isoformat(timespec="seconds")
+        self.ev.at[row, "labelled_as"] = self.ev.at[row, "event_key"]
+        if old_parent != self.ev.at[row, "event_key"] and len(self.extras):   # keep extras linked
+            hit = self.extras["parent_labelled_as"] == old_parent
+            if hit.any():
+                self.extras.loc[hit, "parent_labelled_as"] = self.ev.at[row, "event_key"]
+                save_extras(self.extras)
 
     def _goto(self, k):
         self.i = int(np.clip(k, 0, len(self.view) - 1))
-        self.click, self.t0, self.paused = None, time.time(), False
+        self.click, self.pick_frame, self.t0, self.paused = None, None, time.time(), False
+        self.adding, self.k = False, 0
+
+    def _shown_frame(self):
+        k, ids = self.shown
+        return ids[k] if k is not None and ids else None
+
+    def _add_extra(self, row, style):
+        fid = self._shown_frame()
+        if fid is None:
+            self.message = "frames not loaded yet: nothing added"
+            return
+        e = self.ev.loc[row]
+        x, y = self.click if self.click is not None else (np.nan, np.nan)
+        new = {"extra_id": int(pd.to_numeric(self.extras["extra_id"]).max()) + 1
+               if len(self.extras) else 1,
+               "parent_labelled_as": parent_key(self.ev, row), "parent_event_id": int(e.event_id),
+               "calving_style": style, "frame_id": fid, "t_utc": self.t_of.get(fid, ""),
+               "x": round(x, 1) if x == x else np.nan, "y": round(y, 1) if y == y else np.nan,
+               "reviewed_at": pd.Timestamp.now().isoformat(timespec="seconds")}
+        self.extras = pd.concat([self.extras, pd.DataFrame([new])], ignore_index=True)
+        save_extras(self.extras)
+        self.click = None
+        self.message = f"added extra event: {style} at {fid}" + \
+            ("" if x == x else " (no location: click first to give one)")
 
     def handle_key(self, ch):
         """Returns False to quit."""
-        if ch in ("q", "\x1b"):
-            return False
         row = self.view[self.i]
         e = self.ev.loc[row]
+        if self.adding:                       # a was pressed: this key is the extra's style
+            self.adding = False
+            if ch in EXTRA_STYLES:
+                self._add_extra(row, EXTRA_STYLES[ch])
+            else:
+                self.message = "adding an extra event cancelled"
+            return True
+        if ch in ("q", "\x1b"):
+            return False
         self.message = ""
         if ch in STYLES:
             self._label(row, STYLES[ch], "manual")
             if self.click is not None:
                 self.ev.at[row, "refined_x"], self.ev.at[row, "refined_y"] = [round(v, 1) for v in self.click]
+            if self.pick_frame is not None:
+                self.ev.at[row, "refined_frame_id"] = self.pick_frame
+                self.ev.at[row, "refined_t_utc"] = self.t_of.get(self.pick_frame, "")
             n_extra = 0
             if ch == "X":
                 near = ((self.ev["calving_style"].isin(["", "unsure"]))
@@ -418,10 +671,37 @@ class Reviewer:
                 (f" (+{n_extra} repeats)" if n_extra else "") + \
                 ("" if nxt is not None else "   ALL EVENTS REVIEWED")
         elif ch == "c":
-            self.click = None
-            if not np.isnan(e.refined_x):
+            self.click = self.pick_frame = None
+            if not np.isnan(e.refined_x) or (isinstance(e.refined_frame_id, str) and e.refined_frame_id):
                 self.ev.at[row, "refined_x"] = self.ev.at[row, "refined_y"] = np.nan
+                self.ev.at[row, "refined_frame_id"] = self.ev.at[row, "refined_t_utc"] = ""
                 save(self.ev)
+        elif ch == "f":
+            fid = self._shown_frame()
+            if fid is not None:
+                self.pick_frame = fid
+                self.message = f"event frame set: {fid} (saved with the next label)"
+        elif ch == "a":
+            self.adding = True
+            if not self.paused:
+                self.paused, self.k = True, self.shown[0] or 0
+            self.message = (f"ADD EXTRA EVENT at {self._shown_frame()}: press 1-5 for its style "
+                            "(any other key cancels)")
+        elif ch == "d":
+            exs = self.current_extras()
+            if len(exs):
+                last = exs.index[-1]
+                gone = self.extras.loc[last]
+                self.extras = self.extras.drop(index=last).reset_index(drop=True)
+                save_extras(self.extras)
+                self.message = f"deleted extra event: {gone['calving_style']} at {gone['frame_id']}"
+            else:
+                self.message = "no extra events on this event"
+        elif ch in ("[", ",", "]", "."):
+            if not self.paused:
+                self.paused, self.k = True, self.shown[0] or 0
+            n = len(self.shown[1])
+            self.k = int(np.clip(self.k + (-1 if ch in "[," else 1), 0, max(0, n - 1)))
         elif ch in ("n", " "):
             self._goto(self.i + 1)
         elif ch == "b":
@@ -438,6 +718,10 @@ class Reviewer:
             self.zoom = max(self.zoom - 1, 0)
         elif ch == "p":
             self.paused = not self.paused
+            if self.paused:
+                self.k = self.shown[0] or 0          # freeze on the frame being shown
+            else:
+                self.t0 = time.time()
         return True
 
     def _next_unreviewed(self, start):
@@ -456,17 +740,21 @@ def main():
                     help="only show events with at least this area (full-res px)")
     ap.add_argument("--min-area-m2", type=float, default=None,
                     help="only show events with at least this area in m2")
+    ap.add_argument("--recheck", action="store_true",
+                    help="only show labels carried over approximately from an earlier "
+                         "detection run, to confirm them")
     deployment.add_config_arg(ap)
     args = ap.parse_args()
     set_paths(deployment.load(args.config))
 
-    ev, view, m, shifts, raw_dir, mask = load_data(args.order, args.min_area, args.min_area_m2)
+    ev, view, m, shifts, raw_dir, mask, extras = load_data(args.order, args.min_area,
+                                                           args.min_area_m2, args.recheck)
     if not view:
         sys.exit("No events to review.")
     if not (OUT_CSV.exists()):
         save(ev)
     loader = FrameLoader(m, shifts, raw_dir)
-    rv = Reviewer(ev, view, loader, mask)
+    rv = Reviewer(ev, view, loader, mask, extras)
     print(f"{len(view)} events to show, starting at {rv.i + 1}. Press q to save and quit.")
 
     cv2.namedWindow(WIN, cv2.WINDOW_AUTOSIZE)
@@ -487,6 +775,9 @@ def main():
     counts = rv.ev.loc[view, "calving_style"].replace("", "unreviewed").value_counts()
     print(f"Saved {OUT_CSV}: reviewed {done}/{len(view)}")
     print(counts.to_string())
+    if len(rv.extras):
+        print(f"Extra events ({OUT_DIR / EXTRA_NAME}): {len(rv.extras)}")
+        print(rv.extras["calving_style"].value_counts().to_string())
 
 
 if __name__ == "__main__":

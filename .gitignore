@@ -9,6 +9,7 @@ __pycache__/
 *output*
 *.lst
 calvingFrames/
+logos/
 
 # Python virtual environment
 .venv/

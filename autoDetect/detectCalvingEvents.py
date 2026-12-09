@@ -576,10 +576,11 @@ def main():
                          "stableMask.json exists (default: detection.align_region, else auto)")
     ap.add_argument("--no-previews", action="store_true")
     ap.add_argument("--rebuild-cache", action="store_true")
-    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    deployment.add_workers_arg(ap)
     args = ap.parse_args()
 
     cfg = deployment.load(args.config)
+    args.workers = deployment.workers(cfg, args.workers)
     P = deployment.paths(cfg)
     prep_dir = args.preprocess_dir or P["preprocess"]
     out_dir = args.out_dir or P["detect"]

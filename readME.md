@@ -16,7 +16,8 @@ Another location works too: set `raw_dir` in the deployment config.
 ### The deployment config (`deployment.yaml`)
 Everything specific to one deployment lives in one file, `deployment.yaml`, rather than in
 the scripts: site name, camera and lens, the camera clock's UTC offset (and the evidence for
-it), the image scale, detection thresholds, and where outputs go. Start from
+it), the image scale, detection thresholds, where outputs go, the tide source for the
+calving–tide analysis, and the credit line and logos of the timelapse video. Start from
 `deployment.example.yaml`, which explains every setting.
 ```
 Tunabreen-Camera/
@@ -30,11 +31,21 @@ several deployments; `export DETECTCALVING_CONFIG=/path/to/deployment.yaml` does
 for a whole terminal session. Command-line options override the file.
 
 **Outputs.** With `work_dir` set, every step writes to `<work_dir>/<step>/`
-(`preprocess/`, `autoDetect/`, `autoDetect/cache/`, `manualReview/`, `postprocess/`), so
+(`preprocess/`, `autoDetect/`, `autoDetect/cache/`, `manualReview/`, `analysis/`,
+`postprocess/`), so
 the results stay with the images and not in the code folder. Without it, steps write to
 `detectCalving/<step>/output/` as before. Below, `preprocess/` etc. mean these folders.
 Without any config file the scripts use the old layout, but `buildManifest.py` then needs
 `--utc-offset`.
+
+**Computer load.** Reading and decoding thousands of images keeps every worker busy, and by
+default the scripts use all CPU cores but two. Set `workers` in the config (e.g. `workers:
+12`) to leave room for other work; `--workers N` overrides it for one run. To keep all
+cores but give way to anything else, run a script as `nice -n 19 ionice -c 3 python ...`
+(Linux). In the video scripts (`createHighResCalvingMovie.py`, `createTimelapseVideo.py`)
+and `makeEventAnimations.py` each worker runs OpenCV on one thread, and the video encoder
+(ffmpeg) uses `workers` threads (one per animation in `makeEventAnimations.py --format
+mp4`), so these use about `workers` to twice `workers` cores in all.
 
 `deployments/` keeps the settings of past deployments (Wahlenbergbreen 2026, with its
 clock evidence): copy one next to its `raw-images/` as `deployment.yaml`.
@@ -115,9 +126,9 @@ ffmpeg -version | head -1
 ```
 
 ## Workflow for a new deployment
-Four steps: build the manifest, draw the mask, detect events, review them; then, optionally,
-make videos (see *Videos* below). Each script finds its inputs through the deployment
-config, so it can be run from any folder; the commands below `cd` into each folder for
+Four steps: build the manifest, draw the mask, detect events, review them. Then summarise
+the calving (step 5, with the optional tide analysis) and, if wanted, make videos (see
+*Videos* below). Each script finds its inputs through the deployment config, so it can be run from any folder; the commands below `cd` into each folder for
 clarity. Every script lists its options with `--help`.
 
 ### 1. Build the image manifest (`preprocess/buildManifest.py`)
@@ -312,21 +323,115 @@ whole front marking where the event is. Frames for the next events load in the b
 | `x` | false positive |
 | `X` | false positive, plus every unreviewed event at the same spot over the next 30 min (for repeating shadow edges) |
 | `u` | unsure: comes back later |
-| click / `c` | set / clear a refined location |
+| click | set a refined location (saved with the next label) |
+| `f` | set the displayed frame as the event's frame (saved with the next label) |
+| `c` | clear the refined location and frame |
 | `n` or space, `b`, `j` | next, back, jump to next unreviewed |
-| `+` / `-`, `p` | zoom out / in, pause animation |
+| `+` / `-`, `p` | zoom out / in, pause animation (on the frame being shown) |
+| `[` / `]` | step one frame back / forward (pauses) |
+| `a` then `1`–`5` | add an extra calving event of that style at the displayed frame (and clicked location) |
+| `d` | delete the last extra event added to this event |
 | `q` | save and quit |
+
+**Several calving events in one window.** A detected event can contain more than one
+calving event, e.g. a sheet collapse followed 3 s later by a subaqueous event. Label the
+main one as usual. For each other one: pause (`p`), step with `[` `]` to the frame where
+it happens, click where it is, then press `a` and its style (`1`–`5`). You stay on the same
+event, so you can add several, then label the main event. Extras are listed in purple under
+the header, marked with a diamond, and saved in `manualReview/events_reviewed_extra.csv`
+(style, frame, UTC time, position and the detected event they belong to). They stay
+linked to their event when detection is re-run, and are included in the session backups.
+For the main event, `f` records its exact frame (`refined_frame_id`, `refined_t_utc`).
+The window shows up to 30 frames of each event, so in all but the longest events every
+frame can be stepped through.
 
 A label saves immediately and moves to the next unreviewed event, so you can quit at any
 time and resume later. Results go to `manualReview/events_reviewed.csv`: every
 `events.csv` column plus `calving_style`, `refined_x`/`refined_y` (full-resolution
 pixels), `review_method` (`manual`, or which event a cluster rejection came from) and
-`reviewed_at`. Labels are matched to events by peak frame and position, so re-running
-detection keeps them; labels for events that are no longer detected are written to
-`events_reviewed_unmatched.csv`.
+`reviewed_at` and `labelled_as` (the event the label was given to).
 
-**Back up `events_reviewed.csv`:** it holds your manual work, and output folders are
-excluded from git.
+**Re-running detection keeps your labels** (for a longer period, or with new settings).
+When the review tool starts it:
+1. copies `events_reviewed.csv` and `events_reviewed_unmatched.csv` to
+   `manualReview/backups/`, with the date and time in the name (the 30 most recent are
+   kept);
+2. gives each label back to its event, matched by peak frame and position;
+3. gives a label whose event changed slightly (a different threshold can move its peak
+   frame or centre, or merge it with a neighbour) to the new event that overlaps it in time
+   (±6 s) and lies within 150 px or overlaps its box. These are marked `carried over from
+   <original event>` in `review_method`; `python manualReviewCalving.py --recheck` shows
+   only those, to confirm them (labelling one again removes the mark);
+4. keeps labels whose event is no longer detected in `events_reviewed_unmatched.csv`.
+   Nothing is removed from that file until its event is detected again: each session
+   tries those labels again, so they come back if you return to the earlier settings.
+
+It prints what it did, e.g. `Labels: 198 matched exactly, 3 carried over ..., 1 not
+matched`. Events new in the longer run (or newly above the threshold) are unreviewed:
+`j` jumps to them.
+
+**Still keep your own backup of `events_reviewed.csv`** somewhere outside the processing
+folder: it holds your manual work, and output folders are excluded from git.
+
+### 5. Calving catalogue and summary (`analysis/summariseCalving.py`)
+```bash
+cd ../analysis
+python summariseCalving.py
+python summariseCalving.py --min-area-m2 20     # only detected events at least this big
+python summariseCalving.py --map-frames 61      # more frames in the map's median background
+python summariseCalving.py --rebuild-background # remake the median background
+python summariseCalving.py --full-frame         # map on the whole image, not just the front
+python summariseCalving.py --no-map             # skip the map (it reads raw images)
+```
+Combines every documented calving event into one catalogue: detected events labelled as
+calving (at the frame set with `f` during review, else the detected peak; at the clicked
+location, else the detected centre) and the extra events added during review (at their own
+frame and location). False positives, unsure and unreviewed events are left out. Rates use
+only **fully reviewed hours** (every detected event in the hour labelled) and divide by the
+hours actually observed, so a partly reviewed record or gaps in the images do not lower
+them. Run it again whenever you have reviewed more.
+
+| Output (`analysis/`) | What it is |
+|---|---|
+| `calving_catalogue.csv` | One row per calving event: style, UTC time, source (detected or extra), detected event, position, area (detected events only), number of calving events in the same window |
+| `calving_hourly.csv` | Per clock hour: hours observed, events detected and not yet reviewed, whether fully reviewed, calving events by style, rate per observed hour |
+| `calving_summary.txt` | Counts by style, review progress, rates per observed hour |
+| `calving_rate.png` | Calving events per observed hour by style over time; hours not fully reviewed shaded grey |
+| `calving_sizes.png` | Number of detected events at least a given area (m²), by style |
+| `calving_positions.png` | Where along the front (image column) the events are, by style |
+| `calving_map.png` | Every calving event as a dot coloured by style, on a median image of the ice front |
+| `median_background.jpg` | The map background: median of 31 frames (`--map-frames`) spread evenly over the detection period, each aligned with the detection shifts, at half resolution. Made once and reused while the same frames are picked (`median_background.json` lists them) |
+
+Extra events have no area of their own: the area of their detected event covers every
+calving event in the window (`events_in_window` > 1).
+
+#### Calving and the tide (`analysis/calvingTide.py`)
+```bash
+python calvingTide.py                          # tide source from the config (default how)
+python calvingTide.py --tide-source prediction # Kartverket prediction at tide.lat, tide.lon
+python calvingTide.py --tide-csv my_tide.csv   # your own tide (columns t_utc, tide_m)
+```
+Uses the same calving events and counting rules as `summariseCalving.py` (fully reviewed
+hours only, divided by the time observed) and a tide series every 10 min, relative to mean
+sea level, set in the deployment config's `tide:` section:
+- `how`: observed water level at Ny-Ålesund (Kartverket tide API), × 1.13 and 17 min
+  earlier, as How et al. (2019) for Tempelfjorden (`how_factor`, `how_lag_min`).
+- `prediction`: Kartverket's tide prediction at `tide.lat`, `tide.lon`.
+- `csv`: your own file.
+
+Downloaded tide is saved (`tide_how.csv` or `tide_prediction.csv`) and reused. The download
+needs internet access and sends only the station or site coordinates and the dates.
+
+| Output (`analysis/`) | What it is |
+|---|---|
+| `calving_tide_timeseries.png` | Tide (top, ▼ high water) and calving events per observed hour by style (bottom), on one time axis |
+| `calving_vs_tide.png` | Calving rate of each style at high tide and at low tide (high tide: nearer in time to high water than to low water) |
+| `calving_vs_tide.csv` | Hours observed, calving events and rate, by style, at high and low tide |
+| `calving_tide_events.csv` | The calving catalogue with the tide, hours from high water and tide stage (high or low) at each event |
+
+This is for a general look at the data. Calving comes in bursts, and with a few days of
+record one burst can make a tide stage look busy: check the time-series figure to see
+whether a pattern repeats over several tidal cycles.
 
 ## Videos (`postprocess/`)
 Both scripts read the raw images directly, label every frame with its UTC time from
@@ -347,10 +452,24 @@ python createTimelapseVideo.py --start 2026-07-30T02:00 --end 2026-07-30T03:00
 ```
 Every usable image appears in capture order; damaged and blown-out frames are left out.
 After each gap a note shows how long it was ("Gap: no images for 3 min 20 s"), so gaps
-are visible rather than silently skipped. Writes `timelapse_complete.mp4`. The whole
+are visible rather than silently skipped. Writes `timelapse_complete.mp4`, or with
+`--start`/`--end` a name with their UTC times, e.g. `timelapse_20260730T1330_20260731T1200.mp4`
+(`timelapse_from_...` / `timelapse_to_...` if only one is given; `--out` overrides). The whole
 Wahlenberg record (54,000 images) takes about 20 minutes to make; the video lasts
 images ÷ fps (36 minutes at the default 25 fps, 90 minutes at `--fps 10`).
 `--step N` uses every Nth image for a quick look; `--height` sets the size (default 1080).
+Under the UTC time each frame shows the `credit` text from the deployment config (e.g.
+who made the video); `--credit "..."` changes it for one run, `--credit ""` leaves it out.
+Image files listed in `logos` (PNG with a transparent background is best) are shown side by
+side in the bottom-right corner, `logo_height_px` high in a 1080-px video (or each at its
+own height: `- {file: logos/uni.png, height_px: 150}`), on a white panel
+(`logo_panel: false` to leave it out); `--no-logos` leaves them out for one run. Paths are
+relative to `deployment.yaml` (e.g. `logos/...` for a `logos/` folder next to it; no
+leading `/`), or absolute. The logos are placed by what is visible in them, not by the
+edges of their files (which may hold empty margin): their bottom is level with the bottom
+of the credit box, and their right edge is as far from the side as the text on the left.
+Some logo files include clear space around the logo; give those a larger `height_px` so
+the logos look the same size.
 
 ### Calving events in high resolution (`createHighResCalvingMovie.py`)
 ```bash
@@ -359,13 +478,18 @@ python createHighResCalvingMovie.py --styles sheet_collapse,stack_topple
 python createHighResCalvingMovie.py --source detected --min-area 1500   # before reviewing
 ```
 By default this uses events labelled as calving in `events_reviewed.csv`; false positives,
-unsure and unreviewed events are left out. Each event gets a 1-second title card (event,
+unsure and unreviewed events are left out. Extra calving events added during review are
+shown in their event's window: listed in the title (e.g. "sheet collapse + subaqueous") and
+marked with a labelled purple diamond from the frame where they happen. `--styles` picks a
+window if its main label or any of its extras matches, so a window labelled false positive
+that contains an extra calving event is included. Each event gets a 1-second title card (event,
 style, UTC time, size), then the images from 5 before to 10 after the change (never across
 a gap) at 3456×2304, at 3 fps (`--fps` to change). A box marks the event, or the location
 you clicked during review. Small events also get an enlarged full-resolution inset in the
 top right.
-Writes `calving_events_highres.mp4` and `calving_events_highres_index.csv` (where each
-event starts in the video, in seconds). With `--styles`, the styles are added to both names
+Writes `calving_events_highres.mp4` and `calving_events_highres_index.csv` (one row per
+calving event, main and extra: where its window starts and when it happens in the video, in
+seconds). With `--styles`, the styles are added to both names
 (e.g. `calving_events_highres_sheet_collapse_stack_topple.mp4`), so movies of different
 styles do not overwrite each other; `--out` sets a name of your own. Use `--height 1080` or `--bitrate` for a smaller
 file; at the default 40 Mbit/s the movie is about 5 MB per second of video.

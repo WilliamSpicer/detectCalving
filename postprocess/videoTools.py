@@ -82,6 +82,67 @@ def even_size(w, h):
 
 
 # ------------------------------------------------------------------ drawing
+def logo_strip(logos, panel=True):
+    """Logos side by side, each at its own height in px (logos: list of (path, height)),
+    centred on one line, as a BGRA image (with a white panel behind them if panel).
+    Transparent PNGs keep their transparency. The logos are lined up on the bottom of
+    what is visible in each (not on the edges of their files, which may hold empty margin)."""
+    imgs = []
+    for p, height in logos:
+        im = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+        if im is None:
+            sys.exit(f"ERROR: logo {p} not found or not an image.")
+        if im.ndim == 2:
+            im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGRA)
+        elif im.shape[2] == 3:
+            im = cv2.cvtColor(im, cv2.COLOR_BGR2BGRA)
+        if im.dtype != np.uint8:                      # 16-bit PNG
+            im = (im / 257).astype(np.uint8)
+        w = max(1, int(round(im.shape[1] * height / im.shape[0])))
+        imgs.append(cv2.resize(im, (w, height), interpolation=cv2.INTER_AREA))
+    bottoms = [visible_box(i)[3] for i in imgs]           # last visible row of each logo
+    base = max(bottoms)
+    tops = [base - b for b in bottoms]                    # row of each logo in the strip
+    height = max(t + i.shape[0] for t, i in zip(tops, imgs))
+    gap = int(round(max(i.shape[0] for i in imgs) * 0.35))
+    pad = int(round(height * 0.2)) if panel else 0
+    W = sum(i.shape[1] for i in imgs) + gap * (len(imgs) - 1) + 2 * pad
+    strip = np.zeros((height + 2 * pad, W, 4), np.uint8)
+    if panel:
+        strip[:] = (255, 255, 255, 215)
+    x = pad
+    for im, t in zip(imgs, tops):
+        y = pad + t
+        dst = strip[y:y + im.shape[0], x:x + im.shape[1]]
+        a = im[:, :, 3:4].astype(np.float32) / 255
+        dst[:, :, :3] = (im[:, :, :3] * a + dst[:, :, :3] * (1 - a)).astype(np.uint8)
+        dst[:, :, 3] = np.maximum(dst[:, :, 3], im[:, :, 3])
+        x += im.shape[1] + gap
+    return strip
+
+
+def visible_box(rgba, min_alpha=10):
+    """(x0, y0, x1, y1) of the visible part of a BGRA image (inclusive)."""
+    ys, xs = np.nonzero(rgba[:, :, 3] > min_alpha)
+    if len(xs) == 0:
+        return 0, 0, rgba.shape[1] - 1, rgba.shape[0] - 1
+    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+def overlay(img, rgba, x, y):
+    """Blend a BGRA image onto img with its top-left corner at (x, y)."""
+    H, W = img.shape[:2]
+    h, w = rgba.shape[:2]
+    x0, y0 = max(0, x), max(0, y)                 # parts outside the frame are cut off
+    x1, y1 = min(W, x + w), min(H, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return
+    src = rgba[y0 - y:y1 - y, x0 - x:x1 - x]
+    roi = img[y0:y1, x0:x1]
+    a = src[:, :, 3:4].astype(np.float32) / 255
+    roi[:] = (src[:, :, :3] * a + roi * (1 - a)).astype(np.uint8)
+
+
 def label(img, text, org, scale, color=(255, 255, 255), bg=(0, 0, 0), alpha=0.55,
           thickness=None, pad=None):
     """Text on a translucent box; org is the box's top-left corner. Returns the box."""
@@ -114,7 +175,9 @@ def default_encoder():
     return "h264_videotoolbox" if "h264_videotoolbox" in out.stdout else "libx264"
 
 
-def open_writer(path, w, h, fps, bitrate="12M", encoder=None):
+def open_writer(path, w, h, fps, bitrate="12M", encoder=None, threads=None):
+    """ffmpeg reading raw BGR frames on stdin. threads: encoder threads (libx264; default
+    ffmpeg's own choice, about 1.5 per core)."""
     if shutil.which("ffmpeg") is None:
         sys.exit("ERROR: ffmpeg not found (macOS: brew install ffmpeg; Linux: sudo apt install ffmpeg).")
     encoder = encoder or default_encoder()
@@ -123,6 +186,8 @@ def open_writer(path, w, h, fps, bitrate="12M", encoder=None):
            "-c:v", encoder]
     if encoder == "libx264":
         cmd += ["-preset", "medium", "-crf", "20"]
+        if threads:
+            cmd += ["-threads", str(threads)]
     else:
         cmd += ["-b:v", bitrate, "-allow_sw", "1"]
     cmd += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)]

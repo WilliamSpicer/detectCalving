@@ -12,7 +12,11 @@ For each event (in time order):
     ice falls are visible;
   - the UTC time and image name on every frame.
 
-Needs: events_reviewed.csv (from manualReviewCalving.py).
+Needs: events_reviewed.csv (from manualReviewCalving.py). Extra calving events added
+during review (events_reviewed_extra.csv) are shown in their event's window: listed in
+the title, and marked with a purple diamond from the frame where they happen. A window is
+included if its main label or any of its extras is a calving style asked for, so a window
+labelled false positive that contains an extra calving event is included too.
 Use --source detected to make a movie of the detected events before reviewing.
 
 Usage
@@ -24,7 +28,8 @@ Usage
 
 Outputs (in work_dir/postprocess, or ./output)
   calving_events_highres.mp4          the movie
-  calving_events_highres_index.csv    where each event starts in the movie (seconds)
+  calving_events_highres_index.csv    each calving event (main and extra): where its
+                                      window starts and when it happens in the movie (s)
   With --styles the names get the styles as a suffix, e.g.
   calving_events_highres_sheet_collapse_stack_topple.mp4 (+ _index.csv).
 """
@@ -49,6 +54,7 @@ INSET_FRAC = 1 / 3        # inset width as a fraction of the video width
 MIN_INSET_ZOOM = 1.5      # only show the inset when it enlarges the event at least this much
 MIN_WIN_W, MIN_WIN_H = 600, 400   # full-res px around the event for the inset
 BOX_COLOR = (40, 40, 255)
+EXTRA_COLOR = (255, 80, 255)
 
 
 # ---------------------------------------------------------------- geometry
@@ -119,6 +125,10 @@ def _render(job):
         crop = cv2.resize(full[y0:y1, x0:x1], (iw, ih), interpolation=cv2.INTER_LINEAR)
         zb = [int((v - o) * iw / (x1 - x0)) for v, o in zip(job["box"], (x0, y0, x0, y0))]
         cv2.rectangle(crop, (zb[0], zb[1]), (zb[2], zb[3]), BOX_COLOR, max(1, int(2 * s)), cv2.LINE_AA)
+        for mx, my, txt in job.get("marks", []):           # extra events, in the inset
+            if x0 <= mx < x1 and y0 <= my < y1:
+                p_ = (int((mx - x0) * iw / (x1 - x0)), int((my - y0) * iw / (x1 - x0)))
+                cv2.drawMarker(crop, p_, EXTRA_COLOR, cv2.MARKER_DIAMOND, int(26 * s), max(2, int(3 * s)))
         ix, iy = w - iw - m, m
         cv2.rectangle(img, (ix - 3, iy - 3), (ix + iw + 2, iy + ih + 2), (255, 255, 255), 3)
         img[iy:iy + ih, ix:ix + iw] = crop
@@ -126,6 +136,12 @@ def _render(job):
         # where the inset comes from
         cv2.rectangle(img, (int(x0 * k), int(y0 * k)), (int(x1 * k), int(y1 * k)),
                       (255, 255, 255), max(1, int(1.5 * s)), cv2.LINE_AA)
+
+    # extra calving events: marked from the frame where they happen
+    for mx, my, txt in job.get("marks", []):
+        p_ = (int(mx * k), int(my * k))
+        cv2.drawMarker(img, p_, EXTRA_COLOR, cv2.MARKER_DIAMOND, int(30 * s), max(2, int(3 * s)))
+        vt.label(img, txt, (p_[0] + int(20 * s), p_[1] - int(50 * s)), 0.6 * s, color=EXTRA_COLOR)
 
     # text
     vt.label(img, job["title"], (m, m), 0.85 * s)
@@ -137,22 +153,43 @@ def _render(job):
 
 
 # ---------------------------------------------------------------- main
+def load_extras(ev):
+    """Extra calving events added during review, as a list per event (in time order)."""
+    p = vt.REVIEW_DIR / "events_reviewed_extra.csv"
+    if not p.exists():
+        return [[] for _ in range(len(ev))]
+    x = pd.read_csv(p, dtype={"parent_labelled_as": str, "calving_style": str, "frame_id": str,
+                              "t_utc": str}).sort_values("t_utc")
+    by = {k: g.to_dict("records") for k, g in x.groupby("parent_labelled_as")}
+    lab = ev["labelled_as"].fillna("").astype(str) if "labelled_as" in ev else pd.Series("", index=ev.index)
+    key = lab.where(lab != "", ev["event_key"])
+    return [by.get(k, []) for k in key]
+
+
 def load_events(source, styles, min_area, min_area_m2=None):
     if source == "reviewed":
         p = vt.REVIEW_DIR / "events_reviewed.csv"
         if not p.exists():
             raise SystemExit(f"ERROR: {p} not found. Review events with "
                              "manualReview/manualReviewCalving.py, or use --source detected.")
-        ev = pd.read_csv(p, dtype={"calving_style": str}).fillna({"calving_style": ""})
-        ev = ev[~ev["calving_style"].isin(NOT_CALVING)]
+        ev = pd.read_csv(p, dtype={"calving_style": str, "labelled_as": str, "refined_frame_id": str,
+                                   "refined_t_utc": str}).fillna({"calving_style": ""})
+        ev["extras"] = load_extras(ev)
+        main_ok = ~ev["calving_style"].isin(NOT_CALVING)
         if styles:
-            ev = ev[ev["calving_style"].isin(styles)]
+            main_ok &= ev["calving_style"].isin(styles)
+        extra_ok = ev["extras"].map(lambda xs: any(not styles or x["calving_style"] in styles
+                                                   for x in xs))
+        ev = ev[main_ok | extra_ok].copy()
+        ev["main_is_calving"] = ~ev["calving_style"].isin(NOT_CALVING)
     else:
         p = vt.DETECT_DIR / "events.csv"
         if not p.exists():
             raise SystemExit(f"ERROR: {p} not found. Run autoDetect/detectCalvingEvents.py first.")
         ev = pd.read_csv(p)
         ev["calving_style"] = "not reviewed"
+        ev["extras"] = [[] for _ in range(len(ev))]
+        ev["main_is_calving"] = True
     if "peak_area_m2" not in ev:
         ev["peak_area_m2"] = np.nan                  # events from an older detection run
     ev = ev[ev["peak_area_px"] >= min_area]
@@ -182,10 +219,11 @@ def main():
                          "with the --styles as a suffix, e.g. calving_events_highres_ice_fall.mp4)")
     vt.deployment.add_config_arg(ap)
     ap.add_argument("--bitrate", default="40M")
-    ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 2)))
+    vt.deployment.add_workers_arg(ap)
     args = ap.parse_args()
 
-    vt.configure(args.config)
+    cfg = vt.configure(args.config)
+    args.workers = vt.deployment.workers(cfg, args.workers, cap=8)
     styles = [s.strip() for s in args.styles.split(",") if s.strip()]
     if args.out is None:              # e.g. calving_events_highres_sheet_collapse_stack_topple.mp4
         suffix = "".join(f"_{s}" for s in styles)
@@ -209,18 +247,36 @@ def main():
             print(f"  skipping event {e['event_id']}: frames not in manifest")
             continue
         seg = use["segment_id"]
-        lo, hi = i0, i1
-        while lo > 0 and i0 - lo < CONTEXT_BEFORE and seg.iloc[lo - 1] == seg.iloc[i0]:
+        extras = [dict(x, i=pos.get(x["frame_id"])) for x in e["extras"]]
+        extras = [x for x in extras if x["i"] is not None and seg.iloc[x["i"]] == seg.iloc[i0]]
+        lo, hi = min([i0] + [x["i"] for x in extras]), max([i1] + [x["i"] for x in extras])
+        i_first, i_last = lo, hi
+        while lo > 0 and i_first - lo < CONTEXT_BEFORE and seg.iloc[lo - 1] == seg.iloc[i0]:
             lo -= 1
-        while hi < len(use) - 1 and hi - i1 < CONTEXT_AFTER and seg.iloc[hi + 1] == seg.iloc[i1]:
+        while hi < len(use) - 1 and hi - i_last < CONTEXT_AFTER and seg.iloc[hi + 1] == seg.iloc[i1]:
             hi += 1
-        style = str(e["calving_style"]).replace("_", " ")
+        names = ([str(e["calving_style"])] if e["main_is_calving"] else []) + \
+            [str(x["calving_style"]) for x in extras]
+        style = " + ".join(n.replace("_", " ") for n in names)
         t_peak = pd.Timestamp(e["t_peak_utc"].rstrip("Z"))
         common = dict(w=w, h=h, full_w=full_w, full_h=full_h,
                       window=event_window(e, full_w, full_h), box=event_box(e))
         title = f"Event {e['event_id']}  -  {style}"
-        index.append({"event_id": e["event_id"], "calving_style": e["calving_style"],
-                      "t_peak_utc": e["t_peak_utc"], "video_start_s": round(n_frames / args.fps, 2)})
+        start_s = n_frames / args.fps
+        first_frame_s = (n_frames + card_repeat) / args.fps          # first image after the card
+        if e["main_is_calving"]:
+            rf = e.get("refined_frame_id")
+            i_main = pos.get(rf) if isinstance(rf, str) and rf else pos.get(e.get("peak_frame_id"), i1)
+            index.append({"event_id": e["event_id"], "calving_style": e["calving_style"],
+                          "source": "detected",
+                          "t_utc": e["refined_t_utc"] if isinstance(e.get("refined_t_utc"), str)
+                          and e["refined_t_utc"] else e["t_peak_utc"],
+                          "video_start_s": round(start_s, 2),
+                          "video_time_s": round(first_frame_s + (min(max(i_main, lo), hi) - lo) / args.fps, 2)})
+        for x in extras:
+            index.append({"event_id": e["event_id"], "calving_style": x["calving_style"],
+                          "source": "extra", "t_utc": x["t_utc"], "video_start_s": round(start_s, 2),
+                          "video_time_s": round(first_frame_s + (x["i"] - lo) / args.fps, 2)})
         bf = use.iloc[i0]
         jobs.append(dict(common, kind="card", path=str(raw_dir / bf["path"]),
                          frame_id=bf["frame_id"], shift=shifts.get(bf["frame_id"], (0.0, 0.0)),
@@ -235,18 +291,24 @@ def main():
             r = use.iloc[i]
             phase = ("before" if i <= i0 else "after" if i >= i1 else "during") + \
                     f"   ({i - lo + 1}/{hi - lo + 1})"
+            here = [str(x["calving_style"]).replace("_", " ") for x in extras if x["i"] == i]
+            if here:
+                phase += "   + " + ", ".join(here) + " here"
+            marks = [(x["x"], x["y"], str(x["calving_style"]).replace("_", " "))
+                     for x in extras if x["i"] <= i and pd.notna(x["x"]) and pd.notna(x["y"])]
             jobs.append(dict(common, kind="frame", path=str(raw_dir / r["path"]),
                              frame_id=r["frame_id"], shift=shifts.get(r["frame_id"], (0.0, 0.0)),
-                             repeat=1, title=title, phase=phase,
+                             repeat=1, title=title, phase=phase, marks=marks,
                              ts=r["t"].strftime("%Y-%m-%d %H:%M:%S UTC")))
             n_frames += 1
 
-    print(f"{len(index)} events, {n_frames} video frames ({w}x{h} at {args.fps:g} fps = "
+    n_win = len({r["video_start_s"] for r in index})
+    print(f"{n_win} event windows, {len(index)} calving events, {n_frames} video frames ({w}x{h} at {args.fps:g} fps = "
           f"{vt.fmt_duration(n_frames / args.fps)}); alignment: "
           f"{'from detection run' if shifts else 'none'}")
-    writer = vt.open_writer(args.out, w, h, args.fps, args.bitrate)
+    writer = vt.open_writer(args.out, w, h, args.fps, args.bitrate, threads=args.workers)
     t0, last, done = time.time(), time.time(), 0
-    with Pool(args.workers) as pool:
+    with Pool(args.workers, initializer=vt.deployment.one_thread_worker) as pool:
         for frames in pool.imap(_render, jobs, chunksize=1):
             for fr in frames:
                 writer.stdin.write(fr)

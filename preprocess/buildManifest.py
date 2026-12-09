@@ -225,7 +225,7 @@ def main():
     ap.add_argument("--refresh-exif", action="store_true", help="re-run exiftool")
     ap.add_argument("--full-decode", action="store_true",
                     help="also decode every image with OpenCV (slower, reads all data)")
-    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    deployment.add_workers_arg(ap)
     ap.add_argument("--no-plot", action="store_true", help="skip the coverage figure")
     ap.add_argument("--utc-offset", type=float, default=None,
                     help="hours the camera clock was ahead of UTC "
@@ -235,6 +235,7 @@ def main():
                          "(default: clock.drift_s_per_day in the config)")
     args = ap.parse_args()
     cfg = deployment.load(args.config)
+    args.workers = deployment.workers(cfg, args.workers)
     clock = cfg["clock"]
     utc_offset_h = args.utc_offset if args.utc_offset is not None else clock["utc_offset_h"]
     if utc_offset_h is None:

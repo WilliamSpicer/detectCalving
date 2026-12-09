@@ -14,6 +14,19 @@ site: Example                     # used in figure titles and metadata
 raw_dir: raw-images               # folder holding the camera's 1*CANON folders
 work_dir: processing              # all outputs go here (preprocess/, autoDetect/, ...);
                                   # leave empty to write into detectCalving/<step>/output
+credit: ""                        # text under the UTC time in the timelapse video,
+                                  # e.g. "Your Name, Your University"; empty = none
+logos: []                        # image files (PNG with transparency is best) shown side by
+                                  # side, bottom-right, in the timelapse video; paths relative
+                                  # to this file or absolute, e.g. [logos/uni.png, logos/b.png].
+                                  # An entry can set its own height:
+                                  #   - {file: logos/uni.png, height_px: 150}
+logo_height_px: 70                # logo height in a 1080-px-high video (entries without one)
+logo_panel: true                  # white panel behind the logos (false: logos straight on
+                                  # the image)
+workers:                          # parallel processes for every script (empty = CPU cores
+                                  # - 2). Lower it (e.g. 8) to keep the computer usable while
+                                  # scripts run; --workers overrides it for one run
 
 camera:
   model: Canon EOS 600D           # checked against EXIF by buildManifest.py
@@ -54,3 +67,16 @@ detection:
   align_region: auto              # steady the camera on: auto = stable ground if
                                   # stableMask.json exists (createMask.py --stable),
                                   # else the ice front; or stable / front
+
+tide:                             # for analysis/calvingTide.py (optional)
+  source:                         # how = observed water level at Ny-Alesund (Kartverket),
+                                  #   x how_factor, how_lag_min later (How et al. 2019,
+                                  #   Tempelfjorden: 1.13, 17 min);
+                                  # prediction = Kartverket tide prediction at lat, lon;
+                                  # csv = your own file (columns t_utc, tide_m)
+  lat:                            # prediction: a point in the fjord in front of the glacier
+  lon:
+  how_factor: 1.13
+  how_lag_min: 17                 # minutes the site's tide is ahead of Ny-Alesund
+  csv:                            # csv: path (relative to this file, or absolute)
+  notes: ""

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-Timelapse video of the complete record, with the UTC time on every frame.
+Timelapse video of the complete record, with the UTC time on every frame and, under it,
+the credit line from the deployment config (credit, or --credit). Logos listed in the
+config (logos) are shown in the bottom-right corner.
 
 Uses every usable image in the manifest (damaged and blown-out frames are left out),
 in capture order, straight from the raw images: no downscaled copies are needed,
@@ -16,7 +18,9 @@ Usage
   python createTimelapseVideo.py --start 2026-07-30T02:00 --end 2026-07-30T03:00
   python createTimelapseVideo.py --step 10                # every 10th image (quick look)
 
-Output: timelapse_complete.mp4 in work_dir/postprocess or ./output (or --out)
+Output in work_dir/postprocess or ./output (or --out): timelapse_complete.mp4, or with
+--start / --end e.g. timelapse_20260730T1330_20260731T1200.mp4 (times in UTC; only one
+given: timelapse_from_... or timelapse_to_...)
 Add --config FILE to choose the deployment (see deployment.py).
 """
 
@@ -32,6 +36,17 @@ import pandas as pd
 import videoTools as vt
 
 
+_LOGO = None                     # BGRA logo strip, set in each worker by _init
+_LOGO_BOX = None                 # its visible part (x0, y0, x1, y1)
+
+
+def _init(logo):
+    global _LOGO, _LOGO_BOX
+    vt.deployment.one_thread_worker()
+    _LOGO = logo
+    _LOGO_BOX = vt.visible_box(logo) if logo is not None else None
+
+
 def _render(job):
     path, shift, w, h, full_h, ts, sub, note, title = job
     img = vt.read_frame(path, w, h, shift, full_h)
@@ -39,14 +54,52 @@ def _render(job):
         img = np.zeros((h, w, 3), np.uint8)
         note = (note + "   " if note else "") + "image could not be read"
     s = h / 1080
-    vt.label(img, ts, (int(20 * s), h - int(118 * s)), 1.15 * s)
-    vt.label(img, sub, (int(20 * s), h - int(58 * s)), 0.6 * s, color=(220, 220, 220))
+    box = vt.label(img, ts, (int(20 * s), h - int(118 * s)), 1.15 * s)
+    if sub:
+        box = vt.label(img, sub, (int(20 * s), h - int(58 * s)), 0.6 * s, color=(220, 220, 220))
+    if _LOGO is not None:
+        # visible bottom of the logos level with the bottom of the lowest text box, and
+        # their visible right edge as far from the right side as the text is from the left
+        x0, _, x1, y1 = _LOGO_BOX
+        vt.overlay(img, _LOGO, w - box[0] - x1 - 1, box[3] - y1 - 1)
     if title:
         vt.label(img, title, (int(20 * s), int(20 * s)), 0.8 * s)
     if note:
         vt.label(img, note, (int(20 * s), int(80 * s) if title else int(20 * s)), 0.8 * s,
                  color=(80, 200, 255))
     return img.tobytes()
+
+
+def read_logos(cfg, base):
+    """[(path, height at 1080 px)] from the config's logos: each entry a path, or
+    {file: path, height_px: N} (default height: logo_height_px)."""
+    out = []
+    for k, e in enumerate(cfg.get("logos") or []):
+        if isinstance(e, dict):
+            if "file" not in e or set(e) - {"file", "height_px"}:
+                raise SystemExit(f"ERROR: logos entry {k + 1}: use a path, or "
+                                 "{file: path, height_px: N}.")
+            p, hp = e["file"], e.get("height_px") or cfg["logo_height_px"]
+        else:
+            p, hp = e, cfg["logo_height_px"]
+        out.append((p if Path(p).is_absolute() else base / p, float(hp)))
+    return out
+
+
+def _stamp(t):
+    """UTC time for a file name: 20260730T1330 (seconds added if not zero)."""
+    t = pd.Timestamp(t.rstrip("Z"))
+    return t.strftime("%Y%m%dT%H%M%S" if t.second else "%Y%m%dT%H%M")
+
+
+def default_name(start, end):
+    if start and end:
+        return f"timelapse_{_stamp(start)}_{_stamp(end)}.mp4"
+    if start:
+        return f"timelapse_from_{_stamp(start)}.mp4"
+    if end:
+        return f"timelapse_to_{_stamp(end)}.mp4"
+    return "timelapse_complete.mp4"
 
 
 def main():
@@ -58,15 +111,24 @@ def main():
     ap.add_argument("--end", help="last UTC time to include")
     ap.add_argument("--step", type=int, default=1, help="use every Nth image (default 1)")
     ap.add_argument("--title", default="", help="text shown in the top-left corner")
+    ap.add_argument("--credit", default=None,
+                    help="text under the time (default: credit in the deployment config; "
+                         "--credit \"\" for none)")
+    ap.add_argument("--no-logos", action="store_true", help="leave out the logos in the config")
     ap.add_argument("--no-align", action="store_true", help="do not steady camera drift")
     ap.add_argument("--out", type=Path, default=None,
-                    help="output file (default: timelapse_complete.mp4 in the output folder)")
+                    help="output file (default: timelapse_complete.mp4 in the output folder, or "
+                         "with --start/--end their UTC times in the name)")
     vt.deployment.add_config_arg(ap)
     ap.add_argument("--bitrate", default="12M")
-    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    vt.deployment.add_workers_arg(ap)
     args = ap.parse_args()
-    vt.configure(args.config)
-    args.out = args.out or vt.OUT_DIR / "timelapse_complete.mp4"
+    cfg = vt.configure(args.config)
+    args.workers = vt.deployment.workers(cfg, args.workers)
+    credit = args.credit if args.credit is not None else (cfg.get("credit") or "")
+    base = Path(cfg["config_path"]).parent if cfg.get("config_path") else Path.cwd()
+    logo_list = [] if args.no_logos else read_logos(cfg, base)
+    args.out = args.out or vt.OUT_DIR / default_name(args.start, args.end)
 
     meta, m = vt.load_manifest()
     raw_dir = Path(meta["raw_dir"])
@@ -98,16 +160,21 @@ def main():
     for i, r in enumerate(f.itertuples()):
         ts = r.t.strftime("%Y-%m-%d %H:%M:%S UTC")
         jobs.append((str(raw_dir / r.path), shifts.get(r.frame_id, (0.0, 0.0)), w, h, full_h,
-                     ts, r.frame_id, note[i], args.title))
+                     ts, credit, note[i], args.title))
 
     n_gaps = int((dt > gap_threshold).sum())
     print(f"{len(jobs)} images ({f['t'].iloc[0]} -> {f['t'].iloc[-1]} UTC), {n_gaps} gaps; "
           f"video {w}x{h} at {args.fps:g} fps = {vt.fmt_duration(len(jobs) / args.fps)}")
     print(f"Alignment: {'from detection run' if shifts else 'none'}")
+    logo = None
+    if logo_list:
+        logo = vt.logo_strip([(p, max(8, int(round(hp * h / 1080)))) for p, hp in logo_list],
+                             panel=bool(cfg["logo_panel"]))
+        print("Logos: " + ", ".join(f"{Path(p).name} ({hp:g} px)" for p, hp in logo_list))
 
-    writer = vt.open_writer(args.out, w, h, args.fps, args.bitrate)
+    writer = vt.open_writer(args.out, w, h, args.fps, args.bitrate, threads=args.workers)
     t0, last = time.time(), time.time()
-    with Pool(args.workers) as pool:
+    with Pool(args.workers, initializer=_init, initargs=(logo,)) as pool:
         for k, frame in enumerate(pool.imap(_render, jobs, chunksize=4), start=1):
             writer.stdin.write(frame)
             if time.time() - last > 30 or k == len(jobs):

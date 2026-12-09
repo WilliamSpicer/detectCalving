@@ -11,7 +11,8 @@ scripts use the old layout (raw-images/ next to detectCalving/, outputs in each
 step's output/ folder), but buildManifest.py then needs --utc-offset.
 
 Output folders
-  work_dir set     <work_dir>/preprocess, autoDetect, autoDetect/cache, manualReview, postprocess
+  work_dir set     <work_dir>/preprocess, autoDetect, autoDetect/cache, manualReview,
+                   postprocess, analysis
   work_dir unset   detectCalving/<step>/output (and autoDetect/cache), as before
 """
 
@@ -30,12 +31,19 @@ DEFAULTS = {
     "site": "",
     "raw_dir": None,            # default: raw-images next to detectCalving/
     "work_dir": None,           # default: each step's output/ folder inside detectCalving/
+    "workers": None,            # parallel processes; default: CPU cores - 2 (see workers())
+    "credit": "",               # text under the time in the timelapse video (e.g. who made it)
+    "logos": [],                # image files shown bottom-right in the timelapse video
+    "logo_height_px": 70,       # their height in a 1080-px-high video (scaled with --height)
+    "logo_panel": True,         # white panel behind the logos, so they show on any background
     "camera": {"model": None, "focal_length_mm": None, "pixel_pitch_um": None},
     "clock": {"utc_offset_h": None, "drift_s_per_day": 0.0,
               "drift_ref_camera_time": None, "evidence": ""},
     "scale": {"m_per_px": None, "distance_to_front_m": None, "notes": ""},
     "detection": {"min_area_px": 800, "min_area_m2": None, "k_sigma": 5.0,
                   "align_region": "auto"},
+    "tide": {"source": None, "lat": None, "lon": None, "how_factor": 1.13,
+             "how_lag_min": 17.0, "csv": None, "notes": ""},
 }
 
 
@@ -104,10 +112,11 @@ def paths(cfg):
                 "detect": CODE_DIR / "autoDetect" / "output",
                 "cache": CODE_DIR / "autoDetect" / "cache",
                 "review": CODE_DIR / "manualReview" / "output",
-                "postprocess": CODE_DIR / "postprocess" / "output"}
+                "postprocess": CODE_DIR / "postprocess" / "output",
+                "analysis": CODE_DIR / "analysis" / "output"}
     return {"preprocess": w / "preprocess", "detect": w / "autoDetect",
             "cache": w / "autoDetect" / "cache", "review": w / "manualReview",
-            "postprocess": w / "postprocess"}
+            "postprocess": w / "postprocess", "analysis": w / "analysis"}
 
 
 # ---------------------------------------------------------------------------------
@@ -152,6 +161,35 @@ def scale_summary(cfg, full_w=None):
                 f"(1 px = {hi.min() ** 2:.4f}-{hi.max() ** 2:.4f} m2)")
     v = float(fn(np.array(0.0)))
     return f"{v:.3f} m/px (1 px = {v * v:.4f} m2)"
+
+
+def workers(cfg, cli=None, cap=None):
+    """Number of parallel processes: --workers if given, else `workers` in the config,
+    else all CPU cores but two (at most `cap`, for scripts that gain little from more)."""
+    for v, where in ((cli, "--workers"), (cfg.get("workers"), "workers in the deployment config")):
+        if v is not None:
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                sys.exit(f"ERROR: {where} must be a whole number, not '{v}'.")
+            if n < 1:
+                sys.exit(f"ERROR: {where} must be at least 1.")
+            return n
+    n = max(1, (os.cpu_count() or 2) - 2)
+    return min(n, cap) if cap else n
+
+
+def one_thread_worker():
+    """Pool initializer: OpenCV in this process uses one thread. Without it every worker
+    spreads its resizing and warping over all cores, so --workers would not limit the load."""
+    import cv2
+    cv2.setNumThreads(1)
+
+
+def add_workers_arg(ap):
+    ap.add_argument("--workers", type=int, default=None,
+                    help="parallel processes (default: workers in the deployment config, "
+                         "else CPU cores - 2)")
 
 
 def add_config_arg(ap):

@@ -193,7 +193,7 @@ def render_event(job):
         hold = max(1, int(round(HOLD_LAST_S * FPS)))
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
                "-pix_fmt", "bgr24", "-s", f"{w2}x{h2}", "-r", str(FPS), "-i", "-",
-               "-c:v", "libx264", "-crf", "22", "-pix_fmt", "yuv420p",
+               "-c:v", "libx264", "-crf", "22", "-threads", "1", "-pix_fmt", "yuv420p",
                "-movflags", "+faststart", str(out_path)]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         for f in frames + [frames[-1]] * hold:
@@ -267,11 +267,12 @@ def main():
     ap.add_argument("--format", choices=["webp", "gif", "mp4"], default="webp",
                     help="animated WebP (default; small, plays in browsers and VS Code), "
                          "GIF (plays almost anywhere, ~4x bigger) or MP4 (needs ffmpeg)")
-    ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 2)))
+    deployment.add_workers_arg(ap)
     args = ap.parse_args()
     N_BEFORE, N_AFTER, FPS = args.before, args.after, args.fps
 
     cfg = deployment.load(args.config)
+    args.workers = deployment.workers(cfg, args.workers, cap=8)
     P = deployment.paths(cfg)
     detect_dir = args.detect_dir or P["detect"]
     cache_dir = args.cache_dir or P["cache"]
@@ -319,7 +320,7 @@ def main():
                      {f: shifts[f] for f, *_ in seq if f in shifts}, raw_dir, out, args.format,
                      poly))
     t0, done = time.time(), set()
-    with Pool(args.workers) as pool:
+    with Pool(args.workers, initializer=deployment.one_thread_worker) as pool:
         for k, (eid, ok, n) in enumerate(pool.imap_unordered(render_event, jobs), start=1):
             if ok:
                 done.add(eid)
