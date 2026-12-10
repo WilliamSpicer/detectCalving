@@ -17,6 +17,10 @@ Usage
   python createTimelapseVideo.py --fps 10                 # slower playback
   python createTimelapseVideo.py --start 2026-07-30T02:00 --end 2026-07-30T03:00
   python createTimelapseVideo.py --step 10                # every 10th image (quick look)
+  python createTimelapseVideo.py --aspect native          # whole image (3:2), no cropping
+
+The video is 16:9 by default, so it fills a normal screen: the 3:2 camera image is
+cropped, mostly from the sky (--crop-position). --aspect native keeps the whole image.
 
 Output in work_dir/postprocess or ./output (or --out): timelapse_complete.mp4, or with
 --start / --end e.g. timelapse_20260730T1330_20260731T1200.mp4 (times in UTC; only one
@@ -48,8 +52,11 @@ def _init(logo):
 
 
 def _render(job):
-    path, shift, w, h, full_h, ts, sub, note, title = job
-    img = vt.read_frame(path, w, h, shift, full_h)
+    path, shift, w, h, full_h, crop, ts, sub, note, title = job
+    sw, sh, x0, y0 = crop                         # whole image scaled to sw x sh, then cut
+    img = vt.read_frame(path, sw, sh, shift, full_h)
+    if img is not None:
+        img = np.ascontiguousarray(img[y0:y0 + h, x0:x0 + w])
     if img is None:
         img = np.zeros((h, w, 3), np.uint8)
         note = (note + "   " if note else "") + "image could not be read"
@@ -68,6 +75,31 @@ def _render(job):
         vt.label(img, note, (int(20 * s), int(80 * s) if title else int(20 * s)), 0.8 * s,
                  color=(80, 200, 255))
     return img.tobytes()
+
+
+def frame_geometry(full_w, full_h, height, aspect, position):
+    """Video size (w, h) and crop (scaled_w, scaled_h, x0, y0): each image is scaled to
+    scaled_w x scaled_h and the w x h window at x0, y0 is kept. Too tall for the aspect:
+    rows are cut (position 0 = keep the top, 1 = keep the bottom); too wide: columns are
+    cut equally from both sides."""
+    if not 0 <= position <= 1:
+        raise SystemExit("ERROR: --crop-position must be between 0 and 1.")
+    if aspect == "native":
+        w, h = vt.even_size(height * full_w / full_h, height)
+        return w, h, (w, h, 0, 0)
+    try:
+        a, b = (float(v) for v in aspect.split(":"))
+        target = a / b
+    except ValueError:
+        raise SystemExit(f"ERROR: --aspect must look like 16:9, or be native (not '{aspect}').")
+    w, h = vt.even_size(height * target, height)
+    if full_w / full_h < target:                      # image too tall: cut rows
+        sw = w
+        sh = int(round(w * full_h / full_w))
+        return w, h, (sw, sh, 0, int(round((sh - h) * position)))
+    sh = h                                            # image too wide: cut columns
+    sw = int(round(h * full_w / full_h))
+    return w, h, (sw, sh, (sw - w) // 2, 0)
 
 
 def read_logos(cfg, base):
@@ -107,6 +139,14 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fps", type=float, default=25, help="video frame rate (default 25)")
     ap.add_argument("--height", type=int, default=1080, help="video height in px (default 1080)")
+    ap.add_argument("--aspect", default="16:9",
+                    help="video shape, e.g. 16:9 (default, fills a normal screen; the image is "
+                         "cropped to fit) or native (the whole image, 3:2 for a Canon DSLR, "
+                         "shown with black bars on a 16:9 screen)")
+    ap.add_argument("--crop-position", type=float, default=0.7,
+                    help="where the crop window sits when height is cut: 0 = keep the top of "
+                         "the image, 1 = keep the bottom (default 0.7: most of the cut comes "
+                         "off the sky)")
     ap.add_argument("--start", help="first UTC time to include, e.g. 2026-07-30T02:00")
     ap.add_argument("--end", help="last UTC time to include")
     ap.add_argument("--step", type=int, default=1, help="use every Nth image (default 1)")
@@ -142,7 +182,7 @@ def main():
         raise SystemExit("No usable images in the selected range.")
 
     full_w, full_h = int(f["width"].iloc[0]), int(f["height"].iloc[0])
-    w, h = vt.even_size(args.height * full_w / full_h, args.height)
+    w, h, crop = frame_geometry(full_w, full_h, args.height, args.aspect, args.crop_position)
     shifts = {} if args.no_align else vt.load_shifts()
 
     # Gaps between consecutive frames of the video
@@ -160,11 +200,15 @@ def main():
     for i, r in enumerate(f.itertuples()):
         ts = r.t.strftime("%Y-%m-%d %H:%M:%S UTC")
         jobs.append((str(raw_dir / r.path), shifts.get(r.frame_id, (0.0, 0.0)), w, h, full_h,
-                     ts, credit, note[i], args.title))
+                     crop, ts, credit, note[i], args.title))
 
     n_gaps = int((dt > gap_threshold).sum())
     print(f"{len(jobs)} images ({f['t'].iloc[0]} -> {f['t'].iloc[-1]} UTC), {n_gaps} gaps; "
           f"video {w}x{h} at {args.fps:g} fps = {vt.fmt_duration(len(jobs) / args.fps)}")
+    if (crop[0], crop[1]) != (w, h):
+        kept = (w / crop[0]) * (h / crop[1])
+        print(f"Aspect {args.aspect}: the image is cropped to fit ({kept:.0%} of it shown; "
+              "--aspect native for the whole image)")
     print(f"Alignment: {'from detection run' if shifts else 'none'}")
     logo = None
     if logo_list:

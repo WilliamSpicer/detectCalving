@@ -458,6 +458,11 @@ are visible rather than silently skipped. Writes `timelapse_complete.mp4`, or wi
 Wahlenberg record (54,000 images) takes about 20 minutes to make; the video lasts
 images ÷ fps (36 minutes at the default 25 fps, 90 minutes at `--fps 10`).
 `--step N` uses every Nth image for a quick look; `--height` sets the size (default 1080).
+The video is 16:9 (1920 × 1080) by default, so it fills a normal screen without black bars:
+the camera's 3:2 image is cropped to fit (84% of its height kept), mostly from the sky.
+`--crop-position` sets where the crop window sits (0 = keep the top of the image, 1 = keep
+the bottom; default 0.7), and `--aspect native` keeps the whole image (1620 × 1080, shown
+with black bars on a 16:9 screen); other shapes work too, e.g. `--aspect 4:3`.
 Under the UTC time each frame shows the `credit` text from the deployment config (e.g.
 who made the video); `--credit "..."` changes it for one run, `--credit ""` leaves it out.
 Image files listed in `logos` (PNG with a transparent background is best) are shown side by
